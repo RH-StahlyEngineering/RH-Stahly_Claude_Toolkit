@@ -3,7 +3,7 @@
 // Output: { status, copiedFrom, rows: ["idx: proj | ... | task", ...] }. Does nothing unless the status is Missing.
 // Every click is a real page.mouse.click: JS .click() on the dropdown leaves Copy disabled.
 const tabs = await browser.listPages();
-const page = await browser.getPage(tabs.find(t => t.url && t.url.includes('deltekfirst.com')).id);
+const page = await browser.getPage((tabs.find(t=>t.url&&t.url.includes('deltekfirst.com'))||(()=>{throw new Error('no_deltek_tab: connect with --connect http://127.0.0.1:9222')})()).id);
 const status = await page.evaluate(() => (document.body.innerText.match(/Timesheet Status:\s*(\S+)/) || [])[1] || null);
 const dumpRows = () => page.evaluate(() => {
   const g = document.querySelectorAll('.gridBody.absolute')[0];

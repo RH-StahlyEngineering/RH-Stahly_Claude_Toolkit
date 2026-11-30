@@ -1,6 +1,6 @@
 // add-line-v2.js — reliable +Add Line. Input add2.json: [{"s":"<project search>","phase":"<phase text>","task":"<task text, omit if the phase has none>"}]. Output {allAdded, missing, res}; allAdded comes from a reload, so trust it over res. Reloads per row; clicks lookup TDs with mousedown/up; Select; Save.
 const tabs = await browser.listPages();
-const page = await browser.getPage(tabs.find(t=>t.url&&t.url.includes('deltekfirst.com')).id);
+const page = await browser.getPage((tabs.find(t=>t.url&&t.url.includes('deltekfirst.com'))||(()=>{throw new Error('no_deltek_tab: connect with --connect http://127.0.0.1:9222')})()).id);
 const rows = JSON.parse(await readFile("add2.json"));const res=[];
 const cen=(sel)=>page.evaluate(sel);
 for (const q of rows){

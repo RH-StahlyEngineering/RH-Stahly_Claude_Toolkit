@@ -1,6 +1,6 @@
 // copy-row.js — copies the 0000-00826 6.07 row twice via row Options > Copy (separate line per proposal). Edit loop count/match as needed.
 const tabs = await browser.listPages();
-const page = await browser.getPage(tabs.find(t=>t.url&&t.url.includes('deltekfirst.com')).id);
+const page = await browser.getPage((tabs.find(t=>t.url&&t.url.includes('deltekfirst.com'))||(()=>{throw new Error('no_deltek_tab: connect with --connect http://127.0.0.1:9222')})()).id);
 const out=[];
 for (let k=0;k<2;k++){
   await page.reload();await page.waitForTimeout(6000);

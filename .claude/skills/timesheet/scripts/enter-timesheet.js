@@ -7,7 +7,7 @@
 // Why it works: a 1900x1600 viewport keeps the day inputs on screen, a reload per cell resets row pinning,
 // and real mouse clicks on the row and the day input open the Kendo popup (JS clicks do not).
 const tabs = await browser.listPages();
-const page = await browser.getPage(tabs.find(t => t.url && t.url.includes('deltekfirst.com')).id);
+const page = await browser.getPage((tabs.find(t=>t.url&&t.url.includes('deltekfirst.com'))||(()=>{throw new Error('no_deltek_tab: connect with --connect http://127.0.0.1:9222')})()).id);
 await page.setViewportSize({ width: 1900, height: 1600 });
 const D = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const todo = JSON.parse(await readFile("entries.json")).entries.filter(e => e.status !== "entered");

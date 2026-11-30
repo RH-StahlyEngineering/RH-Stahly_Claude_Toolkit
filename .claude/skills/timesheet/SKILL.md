@@ -18,7 +18,7 @@ These modes are modular. Recording can happen without entering, and entering rea
 
 All paths are hardcoded so this skill works from any conversation:
 
-- **Base directory**: `C:\Users\rharbach\OneDrive - Stahly Engineering\Claude_Code_Timesheets_Deltek`
+- **Base directory**: `%USERPROFILE%\OneDrive - Stahly Engineering\Claude_Code_Timesheets_Deltek` (the profile folder is `rharbach.STAHLY` on the work PC; never hardcode it)
 - **Project CSV** (source of truth for known projects): `{base}/timesheet_projects.csv`
 - **Weekly time files**: `{base}/timesheets/YYYY-MM-DD.json` where the date is the **Saturday ending date** of the week
 - **Operational reference** (Deltek browser automation details): read `references/deltek-guide.md` in this skill's directory when entering time
@@ -141,8 +141,8 @@ These are known shortcuts — use them without asking:
 | Shorthand | Project | Phase | Task | Default Comment |
 |-----------|---------|-------|------|-----------------|
 | IT | 0000-00001 General Overhead | 0006 | 6.04 | (describe work) |
-| PTO / Personal Time / medical or personal appointment | 0000-00200 Personal Time | — | — | PTO |
-| Holiday | 0000-00300 Holiday | — | — | (name of holiday) |
+| PTO / Personal Time / medical or personal appointment | 0000-00200 Personal Time | 0006 Great Falls | — | PTO |
+| Holiday | 0000-00300 Holiday | 0006 Great Falls | — | (name of holiday) |
 | Staff Meeting / scheduling meeting | 0000-00001 General Overhead | 0006 | 6.01 | (describe meeting) |
 | Vehicle maintenance (oil change, etc.) / UAV equipment troubleshooting / total station setup / similar equipment work | 0000-00001 General Overhead | 0006 | 6.06 | (describe equipment task) |
 | Category Development / R&D / innovation discussion / remote sensing update meeting | 0000-00005 R&D/Innovation | 0006 | 6.02 | (describe R&D topic) |
@@ -176,7 +176,7 @@ Every field day gets a task split and units, both shown with the hours for Ryan'
 | Conventional | `TSDAY` 1 for total station, or `GPSDY` 1 for GPS rover; ask which |
 | Every field day | round-trip crew mileage, unit `58` "Mileage Rate 2026 - Survey Crew", miles as quantity, route in the comment |
 
-A rover day and a flight day together: ask whether that is 1 or 2 `GPSDY`.
+A rover day and a flight day together is 1 `GPSDY` (base and rover count as one day).
 
 Record units in the weekly file's `entries` like this:
 ```json
@@ -209,16 +209,16 @@ Then, optionally:
 
 **When to use**: the user says "enter my timesheet", "push my hours to Deltek" or similar.
 
-Scripts live in `scripts/` and run with `dev-browser --connect --timeout <s> run <script>` from that folder. They exchange files with dev-browser's temp dir via `writeFile`/`readFile`. When a step fails, or before writing a new script, read `references/deltek-automation.md`: it holds Chrome setup, the lessons from real runs, the DOM map and the Chrome MCP fallback.
+Scripts live in `scripts/` and run with `dev-browser --connect http://127.0.0.1:9222 --timeout <s> run <script>` (bare `--connect` attaches to Ryan's normal Chrome, where no Deltek tab exists) from that folder. They exchange files with dev-browser's temp dir via `writeFile`/`readFile`. When a step fails, or before writing a new script, read `references/deltek-automation.md`: it holds Chrome setup, the lessons from real runs, the DOM map and the Chrome MCP fallback.
 
-1. **Connect.** `curl -s http://127.0.0.1:9222/json/version` must return JSON. Otherwise launch the debug Chrome; it runs beside Ryan's normal Chrome, so leave that open: `Start-Process "C:\Users\rharbach\AppData\Local\Google\Chrome\Application\chrome.exe" -ArgumentList "--remote-debugging-port=9222","--remote-allow-origins=*","--user-data-dir=C:\Users\rharbach\.chrome-debug-profile","<timesheet URL>"`. Get the Deltek tab's real ID from `browser.listPages()` and pass that ID to `browser.getPage()`; a name-only string opens a blank tab. If the page shows `User ID  Password`, stop until Ryan logs in. Done when the page text shows `Timesheet Status:`.
-2. **Open the week.** `page.goto("https://seaeng.deltekfirst.com/SeaEng/app/#!Timekeeper/view/0/0/00133%7C{Saturday YYYY-MM-DD}%7C00/presentation")`, wait 7 s. If the status is `Missing`, run `copy-previous.js`. Done when the grid 0 row dump is non-empty.
+1. **Connect.** `curl -s http://127.0.0.1:9222/json/version` must return JSON. Otherwise launch the debug Chrome; it runs beside Ryan's normal Chrome, so leave that open: `Start-Process "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe" -ArgumentList "--remote-debugging-port=9222","--remote-allow-origins=*","--user-data-dir=$env:USERPROFILE\.chrome-debug-profile","<timesheet URL>"` (fall back to `C:\Program Files\Google\Chrome\Application\chrome.exe`). Get the Deltek tab's real ID from `browser.listPages()` and pass that ID to `browser.getPage()`; a name-only string opens a blank tab. If the page shows `User ID  Password`, stop until Ryan logs in. Done when the page text shows `Timesheet Status:`.
+2. **Open the week.** `page.goto("https://seaeng.deltekfirst.com/SeaEng/app/#!Timekeeper/view/0/0/00133%7C{Saturday YYYY-MM-DD}%7C00/presentation")`, wait 7 s. If the status is `Missing`, run `copy-previous.js`; if it returns `no_previous_timesheet_in_dropdown`, skip it and add every row in step 4. Done when the grid 0 row dump is non-empty.
 3. **Prepare `entries.json`.** `{entries:[...]}` from the weekly file. Set each `task_name` to the exact Deltek task text from the row dump (e.g. "Information Technology (IT)"; for a row with no task, its phase name, e.g. "Site Survey", "Continuous Improvement"). Add `row_marker` (e.g. "6.07") where a task name repeats across phases. Consolidate: one entry per project+task+day, hours summed, comments joined.
 4. **Preflight.** `preflight.js` returns `{allPresent, missing}`. Add missing rows with `add-line-v2.js` (`add2.json`: `[{"s":"<full project number>","phase":"<phase name>","task":"<task name>"}]`); trust its reload-based `allAdded`. Each distinct survey proposal under 0000-00826 gets its own row (Copy via the row's Options menu, then address it with `row_index`). Done when preflight reports `allPresent: true`.
 5. **Enter.** `enter-timesheet.js` (timeout 400+, about 15 s per cell). It skips entries already `entered`, so re-run it on failures; for `row_not_found` go back to step 4.
 6. **Verify.** `grid-dump.js`: the grid-5 daily totals equal the weekly file's per-day sums. Then `verify-timesheet.js` re-opens every cell for hours and comment; re-verify a failed cell alone before treating it as real (row pinning causes false failures). Done when every cell matches.
-7. **Units.** Enter every `"kind": "units"` entry. Click the **Units** toggle (top right, beside Hours). Units rows are separate from hours rows: add missing ones with +Add Line, which shows Unit Table / Unit / Unit Name columns. Then fill the cells with the same popup flow as hours (quantity in `regHrs`'s place, comment in `#commentEntry`). No script covers this yet, so adapt `enter-timesheet.js` inline. Done when a Units-view dump shows every unit quantity on its day.
-8. **Record.** Set `status: "entered"` on each entered entry in the weekly file. Submit belongs to Ryan: it asks for his password, which he types himself.
+7. **Units.** Enter every `"kind": "units"` entry. Write `units.json` (`[{"s":"<project>","phase":"<phase name>","task":"<task name>","unit":"GPSDY","qty":{"Mon":1},"comments":{"Mon":"..."}}]`, one item per project+task+unit row) and run `enter-units.js` (timeout 300+). It adds each row, fills quantities, saves, then writes each cell comment and reads it back after a reload. Done when every result shows `ok: true`.
+8. **Record.** Set `status: "entered"` on each entered entry in the weekly file. When Ryan asks, run `page.bringToFront()` and click **Submit**; it opens a "Confirm Electronic Signature" password box that Ryan fills himself. Tell him it is in the *debug* Chrome window (its own taskbar icon), not his normal Chrome.
 
 ### Sync from Deltek
 
