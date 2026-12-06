@@ -13,6 +13,8 @@ You coordinate; RH decides. Three ways to work:
 
 Job work (survey jobs, proposals, email) stays outside the queue and the ranking (Job work).
 
+This skill's source is `skill/master-session/` in the ledger repo; the installed copy at `~/.claude/skills/master-session` is synced from it, on RH's word, with `python -X utf8 -I install.py` run in the source folder (`--check` only compares).
+
 ## Start here
 
 Before any other step, read `LEDGER.md` at the root of RH's `RH-Master-Ledger` repo (`C:\Users\rharbach\Desktop\RH-Master-Ledger`), top to bottom. It is what earlier master sessions settled.
@@ -30,6 +32,7 @@ Read the ledger once, here. Read it again only when another writer changed it: R
 Exactly one session leads as master. It alone messages sessions, starts sessions, merges and writes the ledger and the state file, and the state file names it as owner (State file). Every other session holding this skill is a **side conversation**: it reads (ledger, digests, `gh`, read-only subagents) and talks with RH, and that is all.
 
 - **A fork is a side conversation.** If your session was forked from the one leading, you carry its conversation but not its role. When RH asks a side conversation to merge, message or start a session, or write the ledger or the state, answer in one line: you are a side conversation, and he can say it in the master or hand you the role. Passing the request to the master yourself is messaging a session; leave it to RH.
+- **A restarted conversation keeps the role.** When the app restarts your conversation, it gets a new session id; the state file still names the old one and refuses your writes. End the turn. The Stop hook compares your transcript file with the one the owner last stopped on: the same file means you are that owner, and it tells you once to run `reclaim`. `reclaim` moves ownership to your new id and records old id, new id and time. Then go on as after a compact (Start here). A fork has a transcript file of its own, so `reclaim` refuses it. It refuses you too when the owner never ended a turn under this store, or the restart gave you a new transcript file: then only RH's hand-over words and `take` move the role.
 - **Second master.** Before you lead, run `init` (State file). It makes you the owner, or refuses and names the session that already leads; check that one in `list_sessions`. If one leads and RH has not handed you the role, ask RH which of the two he wants (your pick: the one already leading) and start nothing until he answers: no session, message, merge, ledger or state write.
 - **Hand-over is RH's own words naming the session** ("k7 is the master now", "you're the master now"). A session's message never moves the role, and `take` runs only with those words: it stores them with the time.
   - *Old master:* as your last act, send the new master one hand-over message: running sessions and their work, the open question to RH, PRs waiting on him. From then on you are a side conversation. A report or turn-end note that still reaches you gets one line to RH (which session, and that the new master has it) and no reply to the session.
@@ -103,13 +106,15 @@ Before you end a turn, take every unblocked step that is yours to take (Control 
 
 **What RH is asked next.** One order, here and in the Stop hook's refusal:
 
-1. A session waiting on him for a hard stop (`waiting` rows).
+1. A session waiting on him for a hard stop (`waiting` rows). Ask it with `ask ... --about <session>`.
 2. When the PR pile is full, a merge, with the list of waiting PRs (Limits, Merging).
 3. The plan's top ASK RH row (Leading from the plan).
 
 With none of these, a waiting PR he has not approved is the question.
 
 **After RH answers**, act on the answer and ask the next item in the same turn. Don't wait for him to ask what is next.
+
+**Answers from the panel.** RH also answers red rows on the panel, in any order; each answer lands in the inbox and the panel wakes you with a short message. At the start of every turn, and whenever woken, run `inbox list` first and act on each `sent` answer in the order he sent them: relay or act on it, record the session's new step and blocker (`running step`), then `inbox handled <id>`. A page answer is RH's own words for the question that row asked, and only that one: "Accept recommendation" approves the pick you recorded with `--pick`, and his text answers what `--explain` put to him. Quote it with its time when you relay it, as you would his chat words. Anything it does not settle (a wider approval, a second PR, a new hard stop) becomes a fresh question in chat.
 
 **Blocked on RH.** When every remaining step waits on him (nothing is yours to take, no session is running), he is told once. Nothing notifies him on demand; the only thing that reaches him, phone included, is the app's own notification when your turn ends. `room` (State file) prints the line when it is due, and the Stop hook sends you back with it if you missed it:
 
@@ -132,7 +137,7 @@ Run it when you start leading, right after `init`, and again each time the backl
 
 - **One step per issue.** A row moves its issues one step along their own Pocock route: triage, grill, wayfinder, build. Only a `build:` or `go:` row builds. An issue under any other row waits for that step first, however ready it looks and whoever asks.
 - **START NOW rows are yours.** Take each this turn, without asking RH:
-  - `build:<spec group>`: tickets under a spec. Check the implement gate (`references/pocock-flow.md`). It holds: start the session; RH approved once and is not asked again. It does not hold: hold, and ask RH for the missing part.
+  - `build:<spec group>`: tickets under a spec, without the ones an open Blocked-by issue holds (the BLOCKED line). Check the implement gate (`references/pocock-flow.md`). It holds: start the session; RH approved once and is not asked again. It does not hold: hold, and ask RH for the missing part.
   - `triage:<group>`: start one triage session for the group.
 - **ASK RH rows are his.** Each is one question with your pick, written out in the row's text. Ask one per turn, top row first, after a waiting session's hard stop and a full PR pile (Ending a turn, What RH is asked next).
   - `go:<group>`: standalone ready issues. One question shows the group's issues and how many sessions it starts; one go starts the whole group, related issues on one branch. Start none of it before his go; his go is the approval to send `implement` for each of those issues (the implement gate's standalone door).
@@ -158,11 +163,11 @@ Two numbers keep finished work from piling up on RH faster than he can review it
 
 The rule in Ending a turn is enforced: a Stop hook reads your state file and sends you back, once per turn, while a started session is owed its command, closeout or a landed session has an unfinished step, a PR RH approved is green and unmerged, a ready step is untouched or RH has no question. It knows only what you record, so record each change in the step that makes it. The same mod keeps the turn rules in your system prompt while you own the state file, so they hold after a compact.
 
-**A step that waits is not untouched.** When your next step for a session can only wait on that session's own turn or report, record the wait: `running wait <id> --for "<what you wait for>"`. The hook does not send you back for it; `room` and the panel list it with the time it began. Its turn-end note or report wakes you; your next write about the session (`running sent`, `landed ...`, `running add`) ends the wait, or `running wake <id>`. The same for a PR he approved that cannot merge yet: `prs wait <n> --for "<what>"`, `prs wake <n>`. The store is `scripts/state.py` (path relative to this skill's folder); you are its only writer, and the hook and the panel only read.
+**A step that waits is not untouched.** When your next step for a session can only wait on that session's own turn or report, record the wait: `running wait <id> --for "<what you wait for>"`. The hook does not send you back for it; `room` and the panel list it with the time it began. Its turn-end note or report wakes you; your next write about the session (`running sent`, `landed ...`, `running add`) ends the wait, or `running wake <id>`. The same for a PR he approved that cannot merge yet: `prs wait <n> --for "<what>"`, `prs wake <n>`. The store is `scripts/state.py` (path relative to this skill's folder); you are its only writer. The panel only reads. The hook reads, with one write: the `resume` field (your transcript path, and the session it told to `reclaim`; One master).
 
 `python -X utf8 -I scripts/state.py <command>`. The file is `~/.claude/master-session/state.json`; the owner is your session id, read from `CLAUDE_CODE_SESSION_ID`. A write from any other session is refused. `show` prints the state and `<command> -h` the options.
 
-**Panel.** RH's one fixed place to look is a page that shows this file and re-reads it every few seconds. When you start leading, start `python -X utf8 -I scripts/panel.py` in the background and open `http://127.0.0.1:8791/` in the app's Browser pane; it only reads, so leave it running.
+**Panel.** RH's one fixed place to look is a page that shows this file and re-reads it every few seconds. When you start leading, start `python -X utf8 -I scripts/panel.py` in the background and open `http://127.0.0.1:8791/` in the app's Browser pane. It never writes the state; its one write is RH's answer on a red row, appended to the inbox next to the state file. Read it with `inbox list`; after acting on an answer, `inbox handled <id>`. Leave it running. The panel can't wake you (no supported sender; `MASTER_PANEL_WAKE` plugs one in), so keep a timer that checks `inbox list` every few minutes.
 
 **The two explanations.** The panel explains the open question to RH with a Short / Full switch, so every `ask` (with `--displace` and `--replace` too) carries both texts. Write each for a reader who has not seen the transcript: it must stand alone.
 
@@ -176,35 +181,37 @@ The rule in Ending a turn is enforced: a Stop hook reads your state file and sen
 |---|---|
 | You start leading | `init` (add `--fresh` to drop a finished day's content). Refused if another session owns the file: One master |
 | RH hands you the role | `take --words "<his hand-over message, word for word>"` (One master) |
+| The Stop hook tells you the app restarted your conversation | `reclaim` (One master) |
 | RH says pause, resume | `pause`, `resume` |
-| You ask RH a question | `ask --short "<box form>" --explain "<full explanation>" --explain-short "<short explanation>" --pick "<your pick>"` (The two explanations). Refused while one is open |
+| You ask RH a question | `ask --short "<box form>" --explain "<full explanation>" --explain-short "<short explanation>" --pick "<your pick>"` (The two explanations). Refused while one is open. It prints the question's id (`q7`); `show`, `room` and the panel show it. A question that puts a waiting session's hard stop to RH: add `--about <session>` |
 | A hard stop goes ahead of the open question | `ask --displace ...`: the open one is kept and is open again after `answered` |
 | The open question changed | `ask --replace ...` |
-| RH answers it | `answered`, then `ask` the next one, unless it prints a displaced question that is open again |
+| RH answers it | `answered <id>` (the id `ask` printed, or the short form), then `ask` the next one, unless it prints a displaced question that is open again. Refused when the open question is another one: it names the open one and closes nothing. With `--about`, the session's `waiting` row goes too |
 | You tell RH nothing needs him | `idle "<what is running>"`. It holds until your next write |
 | You end a turn with something waiting on RH | `room` prints the "Waiting on you: ..." line when it is due: it opens your closing message, then `notified` (Ending a turn). `blocked` gives the same answer alone; never run both |
 | The backlog may have moved | `lead.py` (Leading from the plan): it rewrites the plan's `queue`, `go` and `frozen` rows |
 | A step of your own becomes yours to take | `queue add <id> --kind build --group <group> --text "<one line>"`; `--kind` anything else (`check`, `triage`) for work that adds no PR |
 | You took a step, or it is done | `queue drop <id>` |
 | A step turns out to wait on RH, or on something else | `queue add <id> --state needs-rh`, or `--state blocked` |
-| A session starts | `running add <id> --group <g> --kind <build, triage, grill, wayfinder> --command "<the command line it is owed>"` (Plan mode step 5). It starts as waiting on its start turn, so ending your turn costs no refusal. Every session gets `--command` or `--no-command "<reason>"`; with neither the hook names it as untouched. `--no-command` is for mechanical work only (Plan mode step 2), and the reason shows on the panel. Add `--deadline <time>` only when you gave it a time box (Peer protocol, Timer) |
+| A session starts | `running add <id> --group <g> --kind <build, triage, grill, wayfinder> --command "<the command line it is owed>"` (Plan mode step 5). It starts as waiting on its start turn, so ending your turn costs no refusal. Every session gets `--command` or `--no-command "<reason>"`; with neither the hook names it as untouched. `--no-command` is for mechanical work only (Plan mode step 2), and the reason shows on the panel. Add `--deadline <HH:MM or YYYY-MM-DDTHH:MM>` only when you gave it a time box (Peer protocol, Timer); `--deadline none` clears it |
 | Its start turn ended and you cannot send the command this turn | `running started <id>`: the command is due, and the hook, `room`, `lead.py` and the panel ("command not sent") name it |
 | Its owed command is confirmed run | `running sent <id>` |
 | Your next step for a session can only wait on its turn or report; the wait is over | `running wait <id> --for "<what>"`; `running wake <id>`, or any other write about that session |
+| A tracked session's step or blocker changed (the panel's table colours and sorts it) | `running step <id> --step <grill\|spec\|tickets\|build\|pr\|merge\|retro\|archive> --on <rh\|session\|pr\|check\|none> --what "<what>" --link <claude:// link from get_session> --name "<its app title>"`. A blocker on rh also needs `--explain "<the /wait-what text: plain English, glossary words, what is decided and why>" --pick "<your recommendation>"`; the store refuses without them and the red row folds the text out. Record it for every tracked session, at every change of step or blocker: a row with no step or blocker is "unknown", and one on the same step over 12 h is "stalled". The hook refuses a stop while a row is unknown, or stalled and not red: find where it stands, push it along, record the step. A stalled red row waits on RH; the table still shows it stalled. A new step clears a stall |
 | A session opens a PR | `running add <id> --pr <n>`; a second PR: the same again |
 | A session ends with no merged PR of its own | `running drop <id>` |
 | A PR waits on RH | `prs add <n> --line "<what it does>" --rung <r> --checks green`. `merges.py` keeps its check state and RH's approval (Merging) |
 | A PR RH approved cannot merge yet (`merges.py check` says no and you can only wait) | `prs wait <n> --for "<what>"`; `prs wake <n>`, or `prs add <n> ...` |
-| A waiting PR is merged; is closed unmerged | `prs drop <n>`: the session that recorded it lands. `prs drop <n> --closed`: no session lands |
+| A waiting PR is merged; is closed unmerged | `merges.py merge` records its own merge (Merging). Merged any other way, your shell `gh pr merge` included: `prs drop <n>`, and the session that recorded it lands. `prs drop <n> --closed`: no session lands |
 | A landed session's step is done | `landed <id> cleanup`, `running sent <id>` (its retro; the candidates step then waits on its report), `landed <id> candidates <n> --issue <number>`, `landed <id> archived --title "<title>"` (Landed sessions and closeout) |
 | One step with several facts | `batch`, the lines on stdin (One call per step) |
 | The retro count or issue number is missing or plainly off | `retro --issue <number> --count <n>` |
 | RH says "close out"; a closeout step is done; after the compact | `closeout start --words "<his message>"`, `closeout done <step>`, `closeout end` (Landed sessions and closeout) |
 | You write the handoff note | `handoff` (reads only): the note's state-derived part, as Markdown |
-| Before you start a session | `room` (reads only): how many sessions may start now and whether a build may (Limits), what waits on which session and since when, approved PRs that are yours to merge, and the blocked line when it is due |
+| Before you start a session | `room` (reads only): how many sessions may start now and whether a build may (Limits), what waits on which session and since when, approved PRs that are yours to merge, time boxes that are over, the open question with its id, and the blocked line when it is due |
 | A group waits for RH's go, gets it | `go add <group> --line "<issues, sessions>"`, `go drop <group>` |
 | A grill's spec is published; its check is settled | `frozen add <group> --reason "spec check: <spec>"` (it covers every group that grill froze and names them), `frozen drop <group>` per group (`lead.py` records every other freeze itself) |
-| A session waits on RH, is answered | `waiting add <id> --line "<what it needs>"`, `waiting drop <id>` |
+| A session waits on RH for a hard stop | `waiting add <id> --line "<what it needs>"`. The row leaves by itself when the session moves on: `answered` for the question asked `--about` it, `inbox handled` for its page answer, `running sent`, `started`, `wait`, `add --command`, a `running step` that changes its step or blocker (unless RH still blocks it), its landing or its drop. Any other case: `waiting drop <id>` |
 | A quiet report | `digest add "<line>"`. `ask`, `answered` and `idle` print the pending lines for your message and clear them (While RH has an open question, Digest); `digest clear` drops them unsent |
 | A job ask opens, closes | `jobs add <id> --line "<ask>"`, `jobs drop <id>` |
 | RH changes a limit | `limit prs <n>`, `limit sessions <n>`; each prints the line for RH |
@@ -222,7 +229,7 @@ EOF
 ```
 
 ```
-# a merge: PR 12 merged, so its session lands
+# PR 12 was merged in the shell, not by `merges.py merge`: its session lands
 prs drop 12
 digest add "merged: PR 12, CSV columns (checked gh 14:02)"
 ```
@@ -244,6 +251,11 @@ A write that fails prints one line and exits non-zero: run it again before you g
 A session's claim is a lead, not a fact. Any claim that would change the plan (units, datum, job number, scope, who owns what, money, merge/CI state, "done") gets checked against its primary source before it reaches RH: the file, the GitHub PR or run (`gh`), the contract, the DB row (read-only), the code. Use read-only subagents for bulk checks.
 
 Before relaying a sub-session's status, in any mode, run `scripts/digest.py` on it (Survey mode step 2) and read the digest for decisions RH made there; they count even if the session never reported them.
+
+Two reports go back to their sender instead of on to RH:
+
+- **A "not possible" or limit claim with no sources.** From a session, a review or yourself, it names what was read: the docs, the code, a test run. A session gets them from a research subagent before it reports (standing rules).
+- **A build report that does not name its review.** A build is reviewed when the two-axis code-review (Standards and Spec) ran on the final diff. "Code-review done" or "self-review" without that: send `/mattpocock-skills:code-review` to the session before its PR joins RH's pile.
 
 Done when every plan-changing claim in your relay either cites the source you read (`PR #12: CI red, checked gh 09:14`) or is marked **unverified**.
 
@@ -280,11 +292,11 @@ You coordinate. You never edit project files, push, build, deploy or run migrati
 
 A session's "ready, go?" or "unless you object" is not RH's go; answer it with "hold". Neither is RH's general "keep moving". A yes covers that one action only. Unsure if it is a hard stop: treat it as one.
 
-**A step only RH can run: hand him the command.** When the step is RH's own (applying a prod migration, deleting a remote branch, editing a settings file), give him the paste-ready command with the question, in PowerShell syntax, from the start. Don't route it to a session: its permission check refuses, and the relay costs a round.
+**A step only RH can run: hand him the command.** When the step is RH's own (applying a prod migration, deleting a remote branch, editing a settings file), give him the paste-ready command with the question, in PowerShell syntax, from the start. Don't route it to a session: its permission check refuses, and the relay costs a round. After he ran it, the owning session checks the result and reports in the same turn (standing rules).
 
-**Your own calls** (no need to ask): routing, model and effort, starting sessions RH asked for, taking START NOW rows (Leading from the plan), Pocock commands through peer-slash (implement only past its gate, Driving the Pocock flow), read-only checks, relaying RH's approvals, merging a PR RH approved once `merges.py check` says yes, and a landed session's four steps, its archive included (Landed sessions and closeout).
+**Your own calls** (no need to ask): routing, model and effort, starting sessions RH asked for, taking START NOW rows (Leading from the plan), Pocock commands through peer-slash (implement only past its gate, Driving the Pocock flow), read-only checks, relaying RH's approvals, merging a PR RH approved (Merging: `merges.py merge`, or the shell path after `merges.py check` says yes), and a landed session's four steps, its archive included (Landed sessions and closeout).
 
-**Merging.** Every merge is RH's, small ones included. Before you list waiting PRs, take an approval or merge, read `references/merging.md`; `scripts/merges.py` does the reading on GitHub and merges nothing itself. Merge only when both hold: RH approved merging that PR (by number or unmistakable name), and `merges.py check <n>` run just before merging says yes: his approval still covers the commit the PR is on now, every check is green on that commit, GitHub reports no merge conflict, and the repo's "Master is red" issue is not open. Red, pending or missing (Actions disabled) = no merge; the same while GitHub has not yet said whether there is a conflict. A PR behind its base merges like any other: `merges.py` prints how far behind, and that holds no merge. Never run `gh pr update-branch` unless RH asks. His approval carries over later merges of the base that leave the PR's own change as it was; any other commit pushed after it needs a new approval. On a conflict the owning session resolves it and RH approves again. When a waiting PR goes red, tell RH that turn: which check failed and its run link. Tell the owning session what to fix. Never re-run, skip or bypass checks or branch protection to get green.
+**Merging.** Every merge is RH's, small ones included. Before you list waiting PRs, take an approval or merge, read `references/merging.md`; `scripts/merges.py` does the reading on GitHub. There are two merge paths, and the repo's `merge_guard` setting picks one; the setting is RH's, and you never write it. Set (the repo's guard script, or "none" for a repo with no guard): `merges.py merge <n> --repo <owner/name>` runs the check, obeys the guard, merges only on a yes and records the drop. Not set: `merges.py merge` merges nothing and says so; run `merges.py check <n>`, and on its yes type the plain line `gh pr merge <n> --repo <owner/name> --merge --delete-branch` in the shell, with the repo as a literal name and no shell variable, so the repo's guard reads it, then `prs drop <n>`. Merge only when both hold: RH approved merging that PR (by number or unmistakable name), and the check says yes: his approval still covers the commit the PR is on now, every check is green on that commit, GitHub reports no merge conflict, and the repo's "Master is red" issue is not open. Red, pending or missing (Actions disabled) = no merge; the same while GitHub has not yet said whether there is a conflict. A PR behind its base merges like any other: `merges.py` prints how far behind, and that holds no merge. Never run `gh pr update-branch` unless RH asks. His approval carries over later merges of the base that leave the PR's own change as it was; any other commit pushed after it needs a new approval. On a conflict the owning session resolves it and RH approves again. A PR that changes gate files also needs the CI owner's label, applied after its last commit: sessions cannot add it, so give RH the paste-ready line `merges.py list` prints, with the merge question, and again after any new commit (`references/merging.md`, Gate-file PRs). When a waiting PR goes red, tell RH that turn: which check failed and its run link. Tell the owning session what to fix. Never re-run, skip or bypass checks or branch protection to get green.
 
 **Relay RH's approvals verbatim.** Quote his exact words in quotation marks with the time, then add your own instructions on separate lines below. Never paraphrase, widen or narrow it. His conditions ("after 8pm", "not 0014") travel inside the quote.
 
@@ -315,7 +327,12 @@ Two messages skip the four parts:
 - **A start brief** (`references/brief-template.md`): pointers and standing rules only, with no time box by default, so no deadline and no timer. It asks for one thing, the reply "Received."; the work arrives as the second message: the route's command, or for mechanical work the list (Plan mode step 5).
 - **A peer-slash command**: the whole message is the command line `/mattpocock-skills:<skill> <args>`, nothing before or after; the mod runs nothing else.
 
-**Timer.** This applies only when you set a time box: the questions above, or a started session you chose to bound (then also `running add ... --deadline <time>`). Every time box you give a session gets a timer, set in the same step as the message that carries it: a one-time wake-up at the deadline (a one-time scheduled task, or the wake-up tool this session has) that names the session and its asks. An idle notice is not a timer; a busy or stuck session never sends one. When the timer fires and no reply came, act then: mark its asks UNKNOWN, get what you can from read-only sources yourself, and move on. A reply that came first makes the timer a no-op.
+**Timer.** This applies only when you set a time box: the questions above, or a started session you chose to bound. In the same step as the message that carries it:
+
+1. Record the deadline in the session's row: `running add <session> --deadline <HH:MM or YYYY-MM-DDTHH:MM>`. A peer you only question has no row: give it one in a `batch`, `running add <id> --kind peer --no-command "time-boxed questions" --deadline <time>` and `running step <id> --step build --on session --what "its answers"`; `running drop <id>` when it answered.
+2. Set a one-time wake-up at the deadline that names the session and its asks, with whichever wake-up tool this session has. No such tool, or the permission mode refuses it: set no timer, tell RH in one line ("No timer for <session>: I check its deadline each turn."), and go on.
+
+At the start of every later turn `room` compares the deadlines with the clock and prints each time box that is over (`Time box over: ...`). When one is over and no reply came (the timer fired, or `room` says so): mark your asks about that session UNKNOWN, get what you can from read-only sources yourself, and move on. UNKNOWN stands until the session reports; then clear the time box (`running add <session> --deadline none`). An idle notice is not a timer; a busy or stuck session never sends one. A reply that came first makes the timer a no-op.
 
 **Waiting.** A session you started tells you itself: act on the app's turn-end note (`wake_when_done: true`, Plan mode step 5); `notify_when_idle` is refused for those. Only for a session you did not start, send with `notify_when_idle: true` (or subscribe with no message) and act on the `[Cross-session idle notice]`. Never poll `ListAgents` or transcripts in a loop or send "are you done?". Silence is not agreement: a peer past its time box gets UNKNOWN for its open asks. Answers are leads: verify them (see Verify before relaying) before they reach RH.
 
@@ -333,8 +350,9 @@ RH describes new work and the roster (Start here) has no session for it.
    - raw inbound issues piling up: triage;
    - mechanical: only a fix list, merge or cleanup RH approved in his words. No flow, mechanical brief. Anything that writes code for an issue goes down one of the routes above.
 3. **Split.** One sub-session per workstream. Fresh session for a deliverable of its own (branch, PR, job, document) or work RH may steer; fork only for a short thread that needs your context; subagent for anything you need back this turn.
-4. **Brief** each one from `references/brief-template.md`, standing rules always. Every Pocock route (build, spec build, triage, grill, wayfinder, prototype) gets the **pointer brief**: where the work is (the issues, or the spec path), constraints, done criteria, and one instruction: reply exactly "Received." and end the turn. The route's command carries the work (step 5), so the brief stays pointers: the session's first turn ends in seconds and your command is its next message. Mechanical work gets the mechanical brief: RH's approval and the done condition, the same "Received." instruction, and the list as its second message. Every brief ends with "Received.".
+4. **Brief** each one from `references/brief-template.md`, standing rules always. Every Pocock route (build, spec build, triage, grill, wayfinder, prototype) gets the **pointer brief**: where the work is (the issues, or the spec path), constraints, done criteria, and one instruction: reply exactly "Received." and end the turn. The route's command carries the work (step 5), so the brief stays pointers: the session's first turn ends in seconds and your command is its next message. Mechanical work gets the mechanical brief: RH's approval and the done condition, the same "Received." instruction, and the list as its second message. Every brief ends with "Received."; a grill or wayfinder brief also carries the route rule after the standing rules (after to-tickets it reports and stops, and builds nothing).
 5. **Start and command.** A Pocock route takes two messages; the second is the one that matters.
+   - **Remote Control.** `start_session` is refused while RH is on Remote Control. Say so up front and ask him to type the request in the desktop app.
    - **Start** each with `start_session`: `initiation: "user_asked"`, `context: "fresh"`, `cwd` the repo or job folder, `use_worktree: true` when it ends in a branch or PR, model and effort per Models and effort, `wake_when_done: true` (the app tells you when its turn ends), `prompt` the brief, `background` its why.
    - **Record** it in the same step with the command it is owed: `running add <session> --group <group> --kind <kind> --command "<command line>"` (State file). The command per route: `references/pocock-flow.md`, Route commands. A mechanical session: `--kind mechanical --no-command "<RH's approval, in short>"`.
    - **Command.** The record starts as waiting on the start turn, so end your turn; the turn-end note wakes you. When the start turn has ended (whatever it replied), send the owed command line through peer-slash as the whole message (Peer protocol), confirm it ran (`references/pocock-flow.md`, Sending), then `running sent <session>`. A mechanical session gets its list as an ordinary message instead. If you cannot send in that turn, run `running started <session>`: the Stop hook then holds you until it is sent.
@@ -344,13 +362,13 @@ Hard stops inside a workstream stay RH's (Control model).
 
 ## Driving the Pocock flow
 
-Before sending any Pocock command to a session, read `references/pocock-flow.md`: where peer-slash works and how to confirm a command ran, the command each route is owed (ask-matt decides the route), the grilling route from grill to a fresh implementation session, and the implement gate with its two doors.
+Before sending any Pocock command to a session, read `references/pocock-flow.md`: where peer-slash works and how to confirm a command ran, the command each route is owed (ask-matt decides the route), the grilling route from grill to a fresh implementation session, and the implement gate with its two doors and its Blocked-by check.
 
 ## Landed sessions and closeout
 
 Before you take a landed session's first step, and before closeout's first step, read `references/closeout.md`: the cleanup check, the Retro candidates issue's line shape, each closeout step and the handoff note.
 
-**Landed.** A session lands when every PR it recorded is merged. Record the number when a session reports its PR (`running add <session> --pr <n>`). The merge reaches the state file two ways: `merges.py list` names the session on the PR's GONE line, or your own `prs drop <n>` after you merged it. From then `room`, `lead.py` and the panel show the session as landed with its next step, and the Stop hook sends you back while a step is unfinished.
+**Landed.** A session lands when every PR it recorded is merged. Record the number when a session reports its PR (`running add <session> --pr <n>`). The merge reaches the state file two ways: `merges.py list` names the session on the PR's GONE line, or the merge itself: `merges.py merge` drops the PR, and after a shell merge you run `prs drop <n>`. From then `room`, `lead.py` and the panel show the session as landed with its next step, and the Stop hook sends you back while a step is unfinished.
 
 A landed session is your own step: four steps in order, each recorded as it is done, with no question to RH. A step that can only wait on the session (its cleanup report, a turn still running) is recorded with `running wait <session> --for "<what>"` (State file); after the retro is sent the store records that wait itself.
 

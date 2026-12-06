@@ -1,6 +1,6 @@
 # Sub-session brief template
 
-The brief is the `prompt` of `start_session`; the why paragraph also goes in `background`. Pick one brief, then append the standing rules unchanged. Every brief ends with the same First turn line: the session replies "Received." and its work arrives as the second message.
+The brief is the `prompt` of `start_session`; the why paragraph also goes in `background`. Pick one brief, then append the standing rules unchanged; a grill or wayfinder brief gets the route rule after them, as its last lines. Every brief ends with the same First turn line: the session replies "Received." and its work arrives as the second message.
 
 ## Pointer brief (every Pocock route: build, spec build, triage, grill, wayfinder, prototype)
 
@@ -14,7 +14,7 @@ Worktree setup: <for a session started with use_worktree: true, the repo's own s
 Live Job: <for a session working a live Job: "When you file an issue from a live Job, add `found-in-use` only if it affected or blocked the Job's output; put the Job id on the body's first line."; else omit>
 Decisions so far: <ledger gist + link to its home, one per line; "none">
 Open for you to decide: <grill, wayfinder, prototype: the design questions left to this session; else omit>
-Done looks like: <the checkable end, e.g. "PR open for #593 with green checks; report to Master">
+Done looks like: <the checkable end, e.g. "PR open for #593, pushed, two-axis code-review run; report to Master"; grill, wayfinder: "tickets written and reported to Master; nothing built">
 First turn: reply exactly "Received." and end your turn. Read nothing and plan nothing yet. Your next message is a command; the work starts there.
 ```
 
@@ -45,8 +45,12 @@ The hard-stop list copies SKILL.md Control model word for word, because a sub-se
 
 ```
 Rules for this session:
-- Time box: none for the work itself. Report to Master at the end of each phase (grill, spec, tickets, fix) and whenever you are blocked.
-- Report with SendMessage to Master session.
+- Time box: none for the work itself.
+- Reports: send Master one, with SendMessage, only when a ticket or phase (grill, spec, tickets, fix) finishes, fails or needs RH. A turn that is still running sends nothing.
+- Pushed: when you have pushed, report it to Master ("pushed: #<PR> <sha>") and end your turn. Master watches the checks and tells you if one goes red.
+- Build reports name the review that ran: the two-axis code-review (`/mattpocock-skills:code-review`, Standards and Spec) on the final diff. A self-review is not that review; if another review ran, say which.
+- "Not possible" and limit claims: before you report one, have a research subagent check it, and name its sources in the report (docs, code, a test run).
+- Production steps: after RH runs a production step for your ticket (migration, deploy, live flag), check its result at the source and report it to Master in the same turn.
 - Hard stops: before any of these, say "holding for RH" and report to Master; RH decides.
   1. Production: deploy, prod migration, DNS, live flag, prod data write.
   2. Money or accounts: paid plans, upgrades, new accounts, keys, paid resources.
@@ -60,4 +64,14 @@ Rules for this session:
 - New sessions: never start one or propose one with a card. Send Master one line: "want session: <title> — <why>". Master asks RH and starts it.
 - Decisions RH makes with you directly: record them at their home (issue comment, ADR, STATE.md), then send Master one line: "RH decided: <gist> — <link>".
 - Missing tools: whenever a CLI, MCP, plugin or connector would help but is unreachable, send Master: "TOOLING GAP: <tool> — would speed <task> — RH must <do what>".
+```
+
+## Route rule (grill and wayfinder: append after the standing rules, unchanged)
+
+A grilling session went from its tickets straight into building three times, on RH's "looks good" to the ticket list. So this rule is the last thing the session reads in its brief.
+
+```
+Rule for this route (grill, wayfinder):
+- After to-tickets, report and stop. Build nothing. The master sends implement after RH's go.
+- RH's "looks good" to the spec or the ticket list approves the spec or the tickets. It is not the go to build.
 ```

@@ -2,7 +2,9 @@
 
     python -X utf8 -I state.py [--state FILE] [--session ID] <command> ...
 
-The owning master records what changed; the Stop hook (`stop`) and the panel only read.
+The owning master records what changed; the Stop hook (`stop`) and the panel only read, with one
+exception: `stop` keeps the `resume` field (the owner's transcript path, and the one session it told to
+`reclaim`), so the role survives a restarted conversation.
 `stop` takes the app's Stop message on stdin and prints one JSON line:
 {"decision": "allow"} or {"decision": "refuse", "reason": ...}, plus "warning" when
 the state file is damaged or unreadable. With no state file (no master has run `init`
@@ -27,6 +29,7 @@ FLOOR_ENV = "WORKTREE_DISK_FLOOR_GB"  # the same floor RH's low-disk worktree ho
 DEFAULT_FLOOR_GB = 5.0
 STATE_ENV = "MASTER_SESSION_STATE"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+NOW_ENV = "MASTER_SESSION_NOW"  # a fixed clock, for tests
 RUN = "python -X utf8 -I scripts/"  # how the master runs a script of this skill, from the skill's folder
 # On Windows a replace fails while a reader (the panel, the hook) has the file open: retry for about two seconds.
 SAVE_TRIES = 40
@@ -59,6 +62,8 @@ FLAG_DESTS = {("queue", "state"): "item_state", ("running", "command"): "owed_co
 KINDS_HELP = "build (adds a PR, counts against both limits), triage (counts against the session cap) or any other word"
 CAPPED_KINDS = ("build", "triage")  # sessions that work unattended: each takes a place under the session cap
 OWED_KINDS = ("build", "triage", "grill", "wayfinder")  # Pocock routes: the work arrives as a command, the second message
+# An `implement` for one issue or ticket (not `implement-spec`): refused while lead.py read that issue as blocked.
+IMPLEMENT_ISSUE = re.compile(r"^/mattpocock-skills:implement\s+#?(\d+)\b")
 RETRO = "/mattpocock-skills:retro"  # owed to every landed build session, after its cleanup and before its archive
 RETRO_KINDS = ("build",)
 RETRO_ISSUE = "Retro candidates"    # the repo's pinned issue the master writes the candidates on
@@ -71,8 +76,16 @@ HANDOFF_DIR = r".scratch\handoffs"  # in the ledger repo
 START_WAIT = "its start turn to end"  # the wait a session starts in: its command is due once that turn ended
 RETRO_WAIT = "its retro report"       # the wait after its retro is sent: the candidates step is due with the report
 DIGEST_HEAD = "Since I asked"
+# A tracked session's place in the flow (`running step`), and what its blocker may wait on. `none`: no blocker.
+STEPS = ("grill", "spec", "tickets", "build", "pr", "merge", "retro", "archive")
+BLOCKERS = ("rh", "session", "pr", "check")
+FINISHING_STEPS = ("retro", "archive")  # grey in the table, like a landed session
+COLOURS = ("red", "amber", "green", "grey")  # the table's order
+STALL_HOURS = 12  # a row on one step this long is stalled: the Stop hook sends the master back
 # Commands `batch` takes no line of: they read, or they decide who owns the file.
-NOT_IN_BATCH = ("stop", "show", "handoff", "blocked", "room", "init", "take", "batch")
+NOT_IN_BATCH = ("stop", "show", "inbox", "handoff", "blocked", "room", "init", "take", "reclaim", "batch")
+RESUMED_HINT = ("You were the master and the app restarted this conversation: end your turn, and the Stop hook "
+                "tells you whether to run `reclaim`.")
 
 
 class Refused(Exception):
@@ -89,7 +102,8 @@ def new_state(owner=None):
         "owner": owner,
         "paused": False,
         "handover": None,            # {words, at, from}: RH's words that moved the role here (`take`)
-        "question": None,            # {short, explain, explain_short, recommendation, asked_at}; before: `full`
+        "question": None,            # {id, short, explain, explain_short, recommendation, asked_at, about}; before: `full`
+        "question_seq": 0,           # the last question id given out: q1, q2, ...
         "displaced": [],             # questions a hard stop displaced, the last one comes back first
         "nothing_needed_said": None,  # the master's "Nothing needs you: ..." line, until the next change
         **{name: [] for name in COLLECTIONS},
@@ -100,6 +114,11 @@ def new_state(owner=None):
         "retro": {"issue": None, "count": 0},  # the Retro candidates issue and how many wait on it for RH
         "closeout": None,            # {words, started_at, asked, done: {step: note}} from `closeout start` to `closeout end`
         "handoff_note": None,        # {file, at}: the last handoff note a closeout wrote
+        "blocked_issues": [],        # {number, by}: issues with an open Blocked-by issue, as lead.py last read them
+        # {transcript, at, offer: {session, at}}: the owner's transcript file as its last Stop message named it,
+        # and the session `stop` told to reclaim. The one field `stop` writes.
+        "resume": None,
+        "reclaims": [],              # {from, to, at, transcript}: each time a resumed conversation took its role back
     }
 
 
@@ -210,10 +229,16 @@ def room(state):
     yours = [f"#{p.get('number')}" for p in merge_steps(state)]
     checks = [f"#{p.get('number')} ({p.get('checks') or 'not read'})" for p in approved if p.get("checks") != "green"]
     if yours:
-        lines.append(f"Approved by RH, yours to merge: {' '.join(yours)} (merges.py check <n>).")
+        lines.append(f"Approved by RH, yours to merge: {' '.join(yours)} (merges.py merge <n> --repo <owner/name>).")
     if checks:
         lines.append(f"Approved by RH, waiting on checks: {' '.join(checks)}.")
     lines += [wait_line(state, w) for w in waits(state)]
+    boxes = time_boxes(state)
+    lines += [box["line"] for box in boxes]
+    question = state["question"]
+    if question:
+        lines.append(f"Open question {question_name(question)} (asked {question.get('asked_at')}). "
+                     f"RH answered it: {answered_how(question)}.")
     retro = state["retro"]
     if retro["count"]:
         lines.append(f"Retro candidates: {retro['count']} on issue #{retro['issue']}. RH sees them at closeout.")
@@ -222,7 +247,34 @@ def room(state):
             "build_starts": 0 if pile_full else free, "other_starts": free, "lines": lines,
             "owed": [{"id": s.get("id"), "command": s.get("command")} for s in owed_commands(state)],
             "landed": landed, "closeout": closing, "closeout_on": bool(state["closeout"]),
-            "waits": waits(state), "unsettled": [s.get("id") for s in unsettled(state)]}
+            "waits": waits(state), "unsettled": [s.get("id") for s in unsettled(state)], "table": table(state),
+            "overdue": [{"id": b["id"], "deadline": b["deadline"], "minutes": b["minutes"]}
+                        for b in boxes if b["minutes"] is not None]}
+
+
+def table(state):
+    """The panel's session table: one row per running session with its colour, in order. Red: blocked on RH;
+    amber: blocked on something else, or step or blocker not recorded (a row from an older master has neither);
+    green: no blocker; grey: landed or finishing. Inside a colour, longest wait first."""
+    rows = []
+    for s in state["running"]:
+        blocker = s.get("blocker") if isinstance(s.get("blocker"), dict) else None
+        unknown = not s.get("step") or "blocker" not in s
+        if is_landed(s) or s.get("step") in FINISHING_STEPS:
+            colour = "grey"
+        elif blocker and blocker.get("on") == "rh":
+            colour = "red"
+        elif blocker or unknown:
+            colour = "amber"
+        else:
+            colour = "green"
+        stalled = colour != "grey" and not unknown and _stalled(s.get("step_since"))
+        rows.append({"id": s.get("id"), "name": s.get("name"), "link": s.get("link"), "step": s.get("step"), "blocker": blocker,
+                     "colour": colour, "unknown": unknown, "stalled": stalled,
+                     "explain": s.get("explain"), "recommendation": s.get("recommendation"),
+                     "since": (blocker or {}).get("since") or s.get("step_since")})
+    # Unknown rows have no time: they sort as the oldest, so a gap in the records is seen first.
+    return sorted(rows, key=lambda r: (COLOURS.index(r["colour"]), r["since"] or ""))
 
 
 def owed_commands(state):
@@ -268,7 +320,68 @@ def merge_steps(state):
 
 
 def _now():
-    return datetime.now().isoformat(timespec="seconds")
+    return os.environ.get(NOW_ENV) or datetime.now().isoformat(timespec="seconds")
+
+
+def question_name(question):
+    """`q7: Merge PR 12?`, or the short form alone for a question recorded before ids."""
+    return f"{question['id']}: {question.get('short')}" if question.get("id") else str(question.get("short"))
+
+
+def answered_how(question):
+    return f"answered {question['id']}" if question.get("id") else f"answered \"{question.get('short')}\""
+
+
+def _due(session):
+    """When the session's time box ends, or None when its `deadline` text is no time this store reads.
+    A time of day alone ("14:30") is on the day the deadline was recorded (`deadline_at`), else today."""
+    text = str(session.get("deadline") or "").strip()
+    try:
+        return datetime.fromisoformat(text) if len(text) > 8 else datetime.combine(
+            datetime.fromisoformat(session.get("deadline_at") or _now()).date(),
+            datetime.strptime(text, "%H:%M").time())
+    except (TypeError, ValueError):
+        return None
+
+
+def _span(minutes):
+    if minutes < 60:
+        return f"{minutes} min"
+    if minutes < 1440:
+        return f"{minutes // 60} h {minutes % 60} min"
+    return f"{minutes // 1440} d {minutes % 1440 // 60} h"
+
+
+def time_boxes(state):
+    """One entry per running session whose time box is over, or whose deadline cannot be compared with the
+    clock: {id, deadline, minutes (None when unreadable), line}. A landed session has no time box left."""
+    out, now = [], datetime.fromisoformat(_now())
+    for s in state["running"]:
+        if not s.get("deadline") or is_landed(s):
+            continue
+        sid, due = s.get("id"), _due(s)
+        if due is None:
+            out.append({"id": sid, "deadline": s["deadline"], "minutes": None, "line": (
+                f"Time box of {sid} until \"{s['deadline']}\": not a time this store reads (HH:MM or "
+                "YYYY-MM-DDTHH:MM). Compare it with the clock yourself.")})
+            continue
+        try:
+            over = int((now - due).total_seconds() // 60)
+        except TypeError:  # one of the two carries a time zone
+            over = int((now.replace(tzinfo=None) - due.replace(tzinfo=None)).total_seconds() // 60)
+        if over > 0:
+            out.append({"id": sid, "deadline": s["deadline"], "minutes": over, "line": (
+                f"Time box over: {sid} was due {s['deadline']}, {_span(over)} ago. No report yet: its open asks are "
+                f"UNKNOWN until it reports; get what you can read-only and move on. It reported: running add {sid} "
+                "--deadline none.")})
+    return out
+
+
+def _stalled(since):
+    try:
+        return (datetime.fromisoformat(_now()) - datetime.fromisoformat(since)).total_seconds() > STALL_HOURS * 3600
+    except (TypeError, ValueError):
+        return False
 
 
 def owed_line(session):
@@ -316,6 +429,7 @@ def mark_merged(state, number):
         if is_landed(session):
             if not was:
                 session.pop("wait", None)  # what it waited on is behind it: its landed steps start now
+                _no_longer_waiting(state, session.get("id"))
             said.append(f"session {session.get('id')} has landed, next: {landed_next(session)}"
                         + ("" if was else f" (its steps are yours, in order: {', '.join(LANDED_STEPS)})"))
         else:
@@ -438,7 +552,7 @@ def handoff_text(state, now=None):
     out += part("Running", running)
     out += part("Waiting on RH", [f"- {line}" for line in waiting_on_rh(state)])
     approved = [p for p in state["prs"] if p.get("approved")]
-    if approved:  # the master's: merge when `merges.py check` says yes
+    if approved:  # the master's: `merges.py merge`
         out += part("PRs RH approved, yours to merge",
                     [f"- PR {p.get('number')}: checks {p.get('checks') or 'not read'}; approved {p['approved']}"
                      for p in approved])
@@ -583,8 +697,8 @@ def decide(state, message):
         more = f" ({len(merges) - 1} more after it)" if len(merges) > 1 else ""
         return {"decision": "refuse", "reason": (
             f"Master session: RH approved PR #{n} and its checks were green{more}: the merge is your step, not a "
-            f"question for him. Run `{RUN}merges.py check {n} --repo <owner/name>`; on yes merge it, then "
-            f"`{RUN}state.py prs drop {n}`. It says no and you can only wait (checks, a red master): "
+            f"question for him. Run `{RUN}merges.py merge {n} --repo <owner/name>`: it checks, merges on a yes and "
+            f"records the drop; with no `merge_guard` set it merges nothing and names the shell path. It says no and you can only wait (checks, a red master): "
             f"`{RUN}state.py prs wait {n} --for \"<what you wait for>\"`."
         )}
     steps = untouched_steps(state)
@@ -606,6 +720,19 @@ def decide(state, message):
             f"writes code for an issue goes down a Pocock route: `{RUN}state.py running add {sid} --command "
             "\"<its route's command>\"`, then send it after its \"Received.\". Only a fix list, merge or cleanup RH "
             f"approved in his words has none: `{RUN}state.py running add {sid} --no-command \"<reason>\"`."
+        )}
+    # a stalled red row waits on RH, not on you: the table flags it, the hook lets it be
+    flagged = [r for r in table(state) if r["colour"] != "grey"
+               and (r["unknown"] or (r["stalled"] and r["colour"] != "red"))]
+    if flagged:
+        r = flagged[0]
+        more = f" ({len(flagged) - 1} more after it)" if len(flagged) > 1 else ""
+        why = ("its step or blocker is unknown" if r["unknown"]
+               else f"it is stalled: on step {r['step']} over {STALL_HOURS} h")
+        return {"decision": "refuse", "reason": (
+            f"Master session: session {r['id']} {why}{more}. Find where it stands and push it along, then record it: "
+            f"`{RUN}state.py running step {r['id']} --step <step> --on <rh|session|pr|check|none> --what \"...\"`. "
+            "A new step clears a stall."
         )}
     report = blocked_report(state)
     tell = (f"the first line of your closing message must be `{report['line']}` (the app's turn-end notification "
@@ -649,10 +776,95 @@ def stop_verdict(path, stdin_text):
         message = json.loads(stdin_text)
         if not isinstance(message, dict):
             raise ValueError("not a JSON object")
-        return decide(state, message)
+        told = _resume_step(path, state, message)
+        return told or decide(state, message)
     except Exception as err:  # noqa: BLE001 - any failure allows the stop
         return {"decision": "allow",
                 "warning": f"master-session Stop hook: could not decide ({type(err).__name__}: {err}); stop allowed."}
+
+
+# --- a restarted conversation ------------------------------------------------
+# The app can restart the master's conversation under a new session id. The transcript file stays the same,
+# and a fork gets a file of its own, so the file tells the resumed owner from a fork. The evidence is the
+# app's own Stop message: `stop` records the owner's transcript, and the one session with another id that
+# stopped on that same file. `reclaim` takes no path from its caller.
+
+def _same_file(a, b):
+    def norm(p):
+        return os.path.normcase(os.path.normpath(str(p).replace("\\", "/")))
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
+def _resume_step(path, state, message):
+    """Keep `resume` current from one Stop message. Returns the refusal that tells a resumed owner to reclaim
+    (once per session id), else None. A failed write is ignored: the stop is never held for it."""
+    session, transcript = message.get("session_id"), message.get("transcript_path")
+    if not state["owner"] or not session or not isinstance(transcript, str) or not transcript:
+        return None
+    resume = state["resume"] if isinstance(state.get("resume"), dict) else None
+    if session == state["owner"]:
+        if resume and _same_file(resume.get("transcript"), transcript):
+            return None
+        new, told = {"transcript": transcript, "at": _now(), "offer": None}, None
+    else:
+        if not resume or not _same_file(resume.get("transcript"), transcript):
+            return None
+        if (resume.get("offer") or {}).get("session") == session:
+            return None  # told already
+        new = {**resume, "offer": {"session": session, "at": _now()}}
+        told = {"decision": "refuse", "reason": (
+            f"Master session: this conversation is the master's, restarted by the app under a new session id "
+            f"(the state file names {state['owner']}; your transcript file is the one it stopped on). Take the "
+            f"role back: `{RUN}state.py reclaim`. Then go on as the master (Start here, After a compact). "
+            "You are told this once.")}
+    try:
+        fresh = load(path)  # the newest content: only this field is changed
+        fresh["resume"] = new
+        save(path, fresh)
+    except Exception:  # noqa: BLE001
+        return None
+    return told
+
+
+def reclaim(path, session):
+    """Move ownership to `session`, the owner's conversation under a new id. Raises Refused unless `stop` saw
+    this session stop on the transcript file the owner last stopped on. Returns the line to print."""
+    if not session:
+        raise Refused(f"no session id: pass --session or set {SESSION_ENV}")
+    try:
+        state = load(path)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        raise Refused(f"state file {path} is missing or damaged ({err}); run `init` as the master") from None
+    old = state["owner"]
+    if old == session:
+        return f"Session {session} is the owner already: nothing to reclaim."
+    resume = state["resume"] if isinstance(state.get("resume"), dict) else {}
+    hand_over = "If RH named you the master, run `take --words \"<his words>\"`; else you are a side conversation."
+    if not resume.get("transcript"):
+        raise Refused(f"no transcript is recorded for the owner ({old}): it has not ended a turn under this "
+                      f"store, so nothing shows you are that conversation. {hand_over}")
+    if (resume.get("offer") or {}).get("session") != session:
+        raise Refused(
+            f"session {session} has not ended a turn on the owner's transcript ({resume['transcript']}): a fork "
+            "or another session has a transcript file of its own and does not take the role this way. The "
+            f"restarted master is told to reclaim when its first turn ends. {hand_over}")
+    state["owner"] = session
+    state["resume"] = {"transcript": resume["transcript"], "at": _now(), "offer": None}
+    state.setdefault("reclaims", []).append(
+        {"from": old, "to": session, "at": _now(), "transcript": resume["transcript"]})
+    save(path, state)
+    return (f"Role reclaimed: owner moved from {old} to {session} (same conversation, restarted by the app; "
+            f"transcript {resume['transcript']}). The content is kept.")
+
+
+def _no_longer_waiting(state, session, args=None):
+    """Drop the `waiting` row of a session that moved on: RH answered it, or its step or blocker changed."""
+    rows = state.get("waiting")
+    if not isinstance(rows, list) or not any(str(w.get("id")) == str(session) for w in rows):
+        return
+    state["waiting"] = [w for w in rows if str(w.get("id")) != str(session)]
+    if args is not None:
+        _say(args, f"Session {session} no longer waits on RH: its waiting row is dropped.")
 
 
 # --- writing -----------------------------------------------------------------
@@ -663,6 +875,30 @@ def _upsert(rows, key, value, fields):
             row.update(fields)
             return
     rows.append({key: value, **fields})
+
+
+def blocked_ticket(state, command):
+    """(number, open blockers) when `command` is an `implement` for an issue lead.py last read as blocked, else None.
+
+    `implement-spec` runs a whole spec and orders its own tickets, so it is never refused here.
+    """
+    found = IMPLEMENT_ISSUE.match(str(command or ""))
+    rows = state.get("blocked_issues")
+    for row in rows if found and isinstance(rows, list) else ():
+        if isinstance(row, dict) and row.get("number") == int(found.group(1)) and row.get("by"):
+            return row["number"], row["by"]
+    return None
+
+
+def _no_implement_while_blocked(state, command):
+    blocked = blocked_ticket(state, command)
+    if blocked:
+        number, by = blocked
+        blockers = ", ".join(f"#{n}" for n in by)
+        raise Refused(
+            f"#{number} is blocked by {blockers}, still open when lead.py last read the repo: send no implement for "
+            f"it and start no session (the implement gate, Blocked-by). When {blockers} is closed, run `{RUN}lead.py` "
+            "again and record the session then.")
 
 
 def _one_grill_per_group(running, session, fields):
@@ -750,9 +986,16 @@ def apply(state, args):
             state["displaced"].append(state["question"])
         explain, explain_short = (text if text and text.strip() else None
                                   for text in (args.explain, args.explain_short))
-        state["question"] = {"short": args.short, "explain": explain or args.short, "explain_short": explain_short,
-                             "recommendation": args.pick,
-                             "asked_at": args.at or datetime.now().isoformat(timespec="seconds")}
+        if args.replace and state["question"] and state["question"].get("id"):
+            qid, about = state["question"]["id"], args.about or state["question"].get("about")
+        else:  # a new question (or one from before ids, reworded): the next id
+            state["question_seq"] = int(state.get("question_seq") or 0) + 1
+            qid, about = f"q{state['question_seq']}", args.about
+        state["question"] = {"id": qid, "short": args.short, "explain": explain or args.short,
+                             "explain_short": explain_short, "recommendation": args.pick,
+                             "asked_at": args.at or _now()}
+        if about:
+            state["question"]["about"] = about
         if args.closeout:
             if not state["closeout"]:
                 raise Refused("closeout is not on: it starts only on RH's word, with `closeout start --words ...`")
@@ -764,12 +1007,28 @@ def apply(state, args):
                          "wait-what style: --explain is the full one (a little context, the decision, the options and "
                          "what each causes, the pick and why), --explain-short the same in three to five sentences. "
                          "Give both: `ask --replace --short ... --explain ... --explain-short ... --pick ...`.")
+        _say(args, f"Question {qid}. When RH answers it: `answered {qid}`.", first=True)
         if not args.replace:  # a new question: the digest goes above it
             _deliver_digest(state, args)
     elif cmd == "answered":
+        closed, which = state["question"], getattr(args, "which", None)
+        if which is not None:
+            if not closed:
+                raise Refused(f"no question is open, so '{which}' is not closed here. `show` prints the state.")
+            names = [str(closed.get(k)).strip().casefold() for k in ("id", "short") if closed.get(k)]
+            if which.strip().casefold() not in names:
+                raise Refused(f"the open question is {question_name(closed)}, not '{which}'. Nothing was closed. "
+                              f"RH answered the open one: `{answered_how(closed)}`.")
         state["question"] = state["displaced"].pop() if state["displaced"] else None
+        if closed and which is None:  # a master on the older skill text: closed all the same, and told which
+            _say(args, f"Closed {question_name(closed)}. Name the question you close: `{answered_how(closed)}`.")
+        if closed and closed.get("about"):
+            _no_longer_waiting(state, closed["about"], args)
+        elif closed and state["waiting"]:
+            _say(args, "Still recorded as waiting on RH: " + ", ".join(str(w.get("id")) for w in state["waiting"])
+                 + ". This answer was for one of them: `waiting drop <id>`.")
         if state["question"]:
-            args.said = f"Open again, the question this one displaced: {state['question'].get('short')}"
+            _say(args, f"Open again, the question this one displaced: {question_name(state['question'])}")
         else:
             _deliver_digest(state, args)
         state["blocked_notified"] = False
@@ -810,14 +1069,46 @@ def apply(state, args):
             row = _row_or_refuse(rows, key, args.key, "running session" if cmd == "running" else "waiting PR",
                                  f"`{cmd} add {args.key} ...` first")
             row.pop("wait", None)
+            if cmd == "running" and args.action in ("wait", "started"):
+                _no_longer_waiting(state, args.key, args)  # it works again: it does not wait on RH
             if args.action == "wait":
                 row["wait"] = {"for": args.wait_for, "since": args.at or _now()}
             elif args.action == "started":
                 if row.get("command") and not row.get("command_sent"):
-                    args.said = (f"Session {args.key}'s start turn ended: send `{row['command']}` through peer-slash "
-                                 f"as the whole message now, confirm it ran, then `running sent {args.key}`.")
+                    _say(args, f"Session {args.key}'s start turn ended: send `{row['command']}` through peer-slash "
+                               f"as the whole message now, confirm it ran, then `running sent {args.key}`.")
                 else:
-                    args.said = f"Session {args.key} is owed no command now: nothing to send."
+                    _say(args, f"Session {args.key} is owed no command now: nothing to send.")
+        if args.action == "step":
+            row = _row_or_refuse(rows, key, args.key, "running session", f"`running add {args.key} ...` first")
+            at = args.at or _now()
+            if args.on not in (None, "none") and not args.what:
+                raise Refused(f"a blocker on {args.on} needs --what: what the session waits for")
+            old = row.get("blocker") if isinstance(row.get("blocker"), dict) else {}
+            same = bool(args.on) and (old.get("on"), old.get("what")) == (args.on, args.what)
+            on = args.on or old.get("on")  # the blocker after this call
+            if on != "rh" and (args.explain or args.recommendation):
+                raise Refused("--explain and --pick go only with a blocker on rh: add `--on rh --what ...`")
+            if args.on == "rh":  # RH decides from the wait-what text: a new blocker on him needs it fresh
+                for flag, field in (("--explain", "explain"), ("--pick", "recommendation")):
+                    if not getattr(args, field) and not (same and row.get(field)):
+                        raise Refused(f"a blocker on rh needs {flag}: the /wait-what text in plain English "
+                                      "(glossary words: what is decided, why) and your recommendation")
+            moved = row.get("step") != args.step or (bool(args.on) and not same)
+            if moved and on != "rh":  # its step or blocker changed and RH does not block it: it waits on him no more
+                _no_longer_waiting(state, args.key, args)
+            if row.get("step") != args.step:  # the stall clock runs from the step's start
+                row["step"], row["step_since"] = args.step, at
+            if args.on and not same:  # an old blocker's explanation must not show under a new one
+                row.pop("explain", None)
+                row.pop("recommendation", None)
+            if args.on == "none" or (not args.on and "blocker" not in row):  # a first step with no --on: none
+                row["blocker"] = None
+            elif args.on:
+                row["blocker"] = {"on": args.on, "what": args.what, "since": old["since"] if same else at}
+            for field in ("link", "name", "explain", "recommendation"):
+                if getattr(args, field) is not None:
+                    row[field] = getattr(args, field)
         if cmd == "prs" and args.action == "drop" and not args.closed:
             landed = mark_merged(state, int(args.key))  # dropped after its merge: the session that built it lands
             if landed:
@@ -829,11 +1120,15 @@ def apply(state, args):
                     f"session {args.key} has landed and its steps are not done (next: {landed_next(gone)}). It leaves "
                     f"the list with `landed {args.key} archived --title \"<its title>\"`, after its steps; a session "
                     "that is gone: add `--skip \"<why>\"`.")
+            _no_longer_waiting(state, args.key, args)
         if args.action == "add":
             value = int(args.key) if cmd == "prs" else args.key
             # `--state` on `queue add` is parsed as item_state: the file option owns `state`.
             flags = {f: getattr(args, FLAG_DESTS.get((cmd, f), f)) for f in fields}
             given = {f: v for f, v in flags.items() if v is not None}
+            if cmd == "running" and "deadline" in given:  # `none` clears a time box; a time of day needs its day
+                clear = str(given["deadline"]).strip().lower() in ("", "none")
+                given["deadline"], given["deadline_at"] = (None, None) if clear else (given["deadline"], _now())
             if cmd == "running" and "pr" in given:  # the PRs it opened: each `--pr` adds one
                 had = next((r.get("pr") for r in rows if str(r.get(key)) == args.key), None)
                 given["pr"] = sorted({*(had if isinstance(had, list) else []), *(_pr_number(n) for n in given["pr"])})
@@ -848,6 +1143,7 @@ def apply(state, args):
                     raise Refused("a session has its command (`--command`) or the reason it has none "
                                   "(`--no-command`), not both")
                 if "command" in given:
+                    _no_implement_while_blocked(state, given["command"])
                     given["command_sent"] = False
             also = []
             if cmd == "frozen" and str(given.get("reason") or "").startswith(SPEC_CHECK):
@@ -865,6 +1161,7 @@ def apply(state, args):
                 if "command" in given:  # owed, and waiting: the master sends it when the start turn ends
                     row["wait"] = {"for": START_WAIT, "since": _now()}
                     row.pop("no_command", None)
+                    _no_longer_waiting(state, args.key, args)
                 elif "no_command" in given:
                     row.pop("command", None)
                     row.pop("command_sent", None)
@@ -883,6 +1180,7 @@ def apply(state, args):
         elif args.action == "sent":
             row = _row_or_refuse(rows, key, args.key, "running session", f"`running add {args.key} ...` first")
             row.pop("wait", None)
+            _no_longer_waiting(state, args.key, args)
             if row.get("command"):
                 row["command_sent"] = True
                 if is_landed(row) and row["command"] == RETRO and "cleanup" in (row.get("landed") or []):
@@ -890,10 +1188,13 @@ def apply(state, args):
                         row["landed"] = [*row["landed"], "retro"]
                         row["wait"] = {"for": RETRO_WAIT, "since": _now()}
             else:
-                args.said = f"Session {args.key} has no owed command recorded: nothing to confirm."
+                _say(args, f"Session {args.key} has no owed command recorded: nothing to confirm.")
         elif args.action == "drop":
-            state[cmd] = [r for r in rows if str(r.get(key)) != args.key]
+            state[cmd] = [r for r in state[cmd] if str(r.get(key)) != args.key]
         elif args.action == "clear":
+            if cmd == "running":
+                for gone in rows:
+                    _no_longer_waiting(state, gone.get("id"))
             state[cmd] = []
         elif args.action == "set":
             try:
@@ -920,6 +1221,8 @@ def _landed_step(state, args):
     step = "archive" if args.step == "archived" else args.step
     done, due = row.setdefault("landed", []), landed_next(row)
     row.pop("wait", None)  # a write about the session: it waits no more (a refused write saves nothing)
+    if step == "archive":
+        _no_longer_waiting(state, sid)
     if step == "archive" and args.skip:  # the session is gone: its remaining steps cannot run
         state["running"] = [r for r in state["running"] if r is not row]
         state["digest"].append(f"archived: {args.title} (steps skipped: {args.skip})")
@@ -962,7 +1265,7 @@ def _closeout(state, args):
         if state["closeout"]:
             args.said = f"Closeout is already on. Next step: {closeout_next(state) or 'none, all done'}."
             return
-        state["closeout"] = {"words": args.words, "started_at": args.at or datetime.now().isoformat(timespec="seconds"),
+        state["closeout"] = {"words": args.words, "started_at": args.at or _now(),
                              "asked": False, "done": {}}
         args.said = ("Closeout is on: start nothing new; running sessions keep running. Steps, in order, each "
                      "recorded with `closeout done <step>`: question (one retro question to RH, with your pick), "
@@ -1005,7 +1308,7 @@ def _closeout(state, args):
             raise Refused(f"the handoff note is not there: {args.file or 'no --file given'}. Write it in the ledger "
                           f"repo under {HANDOFF_DIR} from `handoff`'s output, then `closeout done handoff --file <path>`.")
         note = str(args.file)
-        state["handoff_note"] = {"file": str(args.file), "at": datetime.now().isoformat(timespec="seconds")}
+        state["handoff_note"] = {"file": str(args.file), "at": _now()}
     state["closeout"]["done"][step] = note
     if step == "said":
         args.said = "Closeout recorded done. After the compact, or as the new master: read the state file and the handoff note, then `closeout end`."
@@ -1031,8 +1334,9 @@ def write_command(path, session, args):
             state = new_state()
         if owner != session:
             state["closeout"] = None  # a new owner starts past the old master's closeout; its handoff note stays
+            state["resume"] = None    # the old owner's transcript is not the new owner's
         if cmd == "take":
-            state["handover"] = {"words": args.words, "at": args.at or datetime.now().isoformat(timespec="seconds"),
+            state["handover"] = {"words": args.words, "at": args.at or _now(),
                                  "from": owner}
             args.said = f'Role taken from {owner or "no one"} on RH\'s words: "{args.words}" ({state["handover"]["at"]}).'
         state["owner"] = session
@@ -1041,7 +1345,7 @@ def write_command(path, session, args):
         if state["owner"] != session:
             raise Refused(
                 f"only the master writes the state: session {session} is not the owner ({state['owner']}). "
-                "A side conversation reads (`show`) and writes nothing.")
+                "A side conversation reads (`show`) and writes nothing. " + RESUMED_HINT)
         apply(state, args)
     save(path, state)
 
@@ -1121,8 +1425,73 @@ def owned_state(path, session):
     if state["owner"] != session:
         raise Refused(
             f"only the master writes the state: session {session} is not the owner ({state['owner']}). "
-            "A side conversation reads (`show`) and writes nothing.")
+            "A side conversation reads (`show`) and writes nothing. " + RESUMED_HINT)
     return state
+
+
+# --- the answer inbox --------------------------------------------------------
+# RH's answers from the panel. A file next to the state file, only ever appended to: the panel adds an answer
+# line, the master adds a handled line. So neither rewrites what the other wrote, and the state file keeps
+# one writer.
+
+INBOX_KINDS = ("accept", "text")
+
+
+def inbox_path(path):
+    path = Path(path)
+    return path.with_name(f"{path.stem}.inbox.jsonl")
+
+
+def _inbox_add(path, line):
+    target = inbox_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def inbox_append(path, session, kind, text, since=None):
+    """Append one answer; returns it. `since` is the blocker it answers, so a new blocker leaves it behind."""
+    if kind not in INBOX_KINDS:
+        raise ValueError(f"kind must be one of {INBOX_KINDS}")
+    entry = {"id": uuid.uuid4().hex[:12], "session": str(session), "kind": kind, "text": str(text),
+             "since": since, "at": _now(), "status": "sent"}
+    _inbox_add(path, entry)
+    return entry
+
+
+def inbox(path):
+    """Every answer in sent order, each with status sent or handled. A damaged line is skipped."""
+    try:
+        lines = inbox_path(path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    entries, handled = [], set()
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and "handled" in item:
+            handled.add(item["handled"])
+        elif isinstance(item, dict) and "id" in item:
+            entries.append(item)
+    for e in entries:
+        e["status"] = "handled" if e["id"] in handled else "sent"
+    return entries
+
+
+def inbox_handled(path, session, entry_id):
+    """Mark one answer handled, as the master. Raises Refused."""
+    state = owned_state(path, session)
+    entry = next((e for e in inbox(path) if e["id"] == entry_id), None)
+    if entry is None:
+        raise Refused(f"no answer {entry_id} in the inbox: `inbox list` shows them")
+    _inbox_add(path, {"handled": entry_id, "at": _now()})
+    if any(str(w.get("id")) == entry["session"] for w in state["waiting"]):  # RH answered it: it waits no more
+        _no_longer_waiting(state, entry["session"])
+        save(path, state)
+        return f"Session {entry['session']} no longer waits on RH: its waiting row is dropped."
+    return None
 
 
 # --- command line ------------------------------------------------------------
@@ -1135,6 +1504,10 @@ def build_parser():
 
     sub.add_parser("stop", help="decide a stop: the app's Stop message on stdin, a JSON verdict out")
     sub.add_parser("show", help="print the state (anyone may read)")
+    p = sub.add_parser("inbox", help="RH's answers from the panel, next to the state file")
+    isub = p.add_subparsers(dest="action", required=True)
+    isub.add_parser("list", help="every answer in the order RH sent them, JSON (anyone may read)")
+    isub.add_parser("handled", help="you acted on this answer: its row leaves Sent").add_argument("id")
     sub.add_parser("handoff", help="print the state-derived part of the handoff note, as Markdown (anyone may read)")
     p = sub.add_parser("retro", help="the Retro candidates issue and how many candidates wait on it")
     p.add_argument("--issue", help="the pinned issue's number")
@@ -1176,6 +1549,9 @@ def build_parser():
         if name == "take":
             p.add_argument("--words", required=True, help="RH's hand-over message, word for word")
             p.add_argument("--at", help="when he said it (default: now)")
+    sub.add_parser("reclaim", help="the app restarted your conversation under a new session id: take the role "
+                                   "back. Works only after the Stop hook saw you stop on the owner's transcript "
+                                   "file, so a fork (its own transcript) is refused")
     sub.add_parser("pause", help="RH said pause: the Stop rule is suspended")
     sub.add_parser("resume", help="RH said resume: the Stop rule applies again")
     p = sub.add_parser("ask", help="record the one open question to RH")
@@ -1192,7 +1568,12 @@ def build_parser():
                       help="a hard stop goes ahead of the open question, which is kept and comes back on `answered`")
     over.add_argument("--replace", action="store_true", help="the open question, reworded")
     p.add_argument("--closeout", action="store_true", help="closeout's one retro question")
-    sub.add_parser("answered", help="RH answered: the question it displaced is open again, else none is")
+    p.add_argument("--about", metavar="SESSION", help="the session whose hard stop this question puts to RH (its "
+                                                      "`waiting` row): `answered` then drops that row")
+    p = sub.add_parser("answered", help="RH answered: the question it displaced is open again, else none is")
+    p.add_argument("which", nargs="?", metavar="ID-OR-SHORT",
+                   help="the question RH answered: the id `ask` printed (q7) or its short form. Refused when the "
+                        "open question is another one. Left out: closes whichever is open and says which")
     p = sub.add_parser("idle", help="record that you told RH `Nothing needs you: <text>`")
     p.add_argument("text")
     sub.add_parser("notified", help="the blocked notification was sent (cleared by `answered`)")
@@ -1234,6 +1615,10 @@ def build_parser():
             elif (name, field) == ("running", "pr"):
                 add.add_argument("--pr", action="append", metavar="N",
                                  help="a PR this session opened; repeat for more, a later call adds to them")
+            elif (name, field) == ("running", "deadline"):
+                add.add_argument("--deadline", metavar="TIME",
+                                 help="the end of a time box you gave it: HH:MM (today) or YYYY-MM-DDTHH:MM. `room` "
+                                      "prints it once it is over; `none` clears it")
             else:
                 add.add_argument(f"--{field}")
         if name == "running":
@@ -1241,6 +1626,18 @@ def build_parser():
                 "key", metavar=key.upper())
             csub.add_parser("started", help="the session's start turn ended: its owed command is due now").add_argument(
                 "key", metavar=key.upper())
+            step = csub.add_parser("step", help="the session's step, blocker and app link, for the panel's table; "
+                                                "record it at every change")
+            step.add_argument("key", metavar=key.upper())
+            step.add_argument("--step", required=True, choices=STEPS)
+            step.add_argument("--on", choices=(*BLOCKERS, "none"),
+                              help="what blocks it: rh, session, pr or check; none: nothing (left out: kept)")
+            step.add_argument("--what", help="what it waits for (needed with a blocker)")
+            step.add_argument("--link", help="its claude:// app link, from get_session")
+            step.add_argument("--name", help="its title in the Claude app, the table's link text")
+            step.add_argument("--explain", help="the wait-what text for a blocker on RH")
+            step.add_argument("--pick", dest="recommendation", help="your recommendation for a blocker on RH")
+            step.add_argument("--at", help="since when (default: now)")
         if name in ("running", "prs"):
             what = "session's turn or report" if name == "running" else "PR's checks or a red master"
             wait = csub.add_parser("wait", help=f"your next step for it can only wait on the {what}: the Stop hook "
@@ -1328,6 +1725,25 @@ def run(args, stdin):
         except (OSError, ValueError, KeyError, TypeError) as err:
             print(f"state file {path} is missing or damaged ({err})", file=sys.stderr)
             return 1
+        return 0
+    if args.command == "inbox":
+        if args.action == "list":
+            print(json.dumps(inbox(path), ensure_ascii=False))
+            return 0
+        try:
+            said = inbox_handled(path, args.session or os.environ.get(SESSION_ENV), args.id)
+        except Refused as err:
+            print(f"refused: {err}", file=sys.stderr)
+            return 2
+        if said:
+            print(said)
+        return 0
+    if args.command == "reclaim":
+        try:
+            print(reclaim(path, args.session or os.environ.get(SESSION_ENV)))
+        except Refused as err:
+            print(f"refused: {err}", file=sys.stderr)
+            return 2
         return 0
     if args.command == "batch":
         try:

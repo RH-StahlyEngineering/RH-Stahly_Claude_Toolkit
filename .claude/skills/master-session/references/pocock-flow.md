@@ -32,7 +32,7 @@ Every session you start on a Pocock route is owed one command: the second messag
 Past the spec door, choose:
 
 - **`implement-spec <spec path>`** (default): the whole spec in one session, on one integration branch, as one PR.
-- **`implement <ticket>` per ticket**, when the tickets must land separately: the spec or a ticket says each ticket is its own PR; a production step or other hard stop sits between tickets (migration, deploy, live flag, spending); or RH said so. Blockers first, one session and one PR per ticket. A ticket starts only when its blocker's PR is open and that run has finished; independent tickets may run side by side under the session cap (Limits). Each PR joins RH's pile as its own approval.
+- **`implement <ticket>` per ticket**, when the tickets must land separately: the spec or a ticket says each ticket is its own PR; a production step or other hard stop sits between tickets (migration, deploy, live flag, spending); or RH said so. Blockers first, one session and one PR per ticket. A ticket starts only when its Blocked-by issues are closed (the implement gate); independent tickets may run side by side under the session cap (Limits). Each PR joins RH's pile as its own approval.
 
 The spec and tickets do not settle which: ask RH once for that spec (your pick: `implement-spec`) and record his answer (Ledger).
 
@@ -40,10 +40,11 @@ The spec and tickets do not settle which: ask RH once for that spec (your pick: 
 
 One session holds grill, spec and tickets:
 
+0. Its brief ends with the route rule (`references/brief-template.md`): "After to-tickets, report and stop. Build nothing. The master sends implement after RH's go." The same for a wayfinder brief.
 1. Start turn ends: send its owed command, `/mattpocock-skills:grill-with-docs` (Route commands). RH answers the grill in that session.
 2. Grill reported done: verify the decision homes it names exist (Verify before relaying), then send `/mattpocock-skills:to-spec` to the **same** session.
 3. Spec reported written: send `/mattpocock-skills:to-tickets` to the same session, and ask RH one question: approve the spec at `<path>`? For a grill taken from the plan, also start the spec check (`references/leading.md`, Freeze and grills).
-4. Tickets reported written: that session is done with this effort.
+4. Tickets reported written: that session is done with this effort and builds nothing. RH's "looks good" to its ticket list is not the go to build: the gate below still decides, and the build goes to a fresh session (step 5). A grilling session that starts building: tell it to stop and report what it changed.
 5. **Implementation in a fresh session.** Once the gate holds, start a new sub-session (Plan mode steps 4 and 5, `use_worktree: true`). Its pointer brief names the spec path, the tickets folder, the tracker, and the branch holding them (have the grilling session commit them first if they are not). Add it to the roster. When its start turn ends, send its owed command: `implement-spec`, or the first ticket's `implement` (Route commands, Spec builds).
 
 ## The implement gate
@@ -62,9 +63,11 @@ One session holds grill, spec and tickets:
 - the plan does not hold it: it sits in a `go:` or `win:` row, not under `held:`, WAITING or a frozen group;
 - RH's own words gave the go on that issue or its group (quote them with the time). His go is the approval; no spec is needed.
 
+**Blocked-by, both doors.** Every issue the ticket or issue lists as Blocked by is closed. An open one: start no session and send no `implement`; the ticket waits until its blocker is closed. `lead.py` checks GitHub's blocked-by links on every run: a blocked ticket gets no row, the BLOCKED line names its open blockers, and `running add --command` refuses an `implement` for it (the blocker closed since: run `lead.py` again). For a ticket outside GitHub (local markdown), read its Blocked by line and check each one yourself.
+
 A session's "shall I implement?" is not the gate: answer "hold". A condition missing: hold and ask RH for it. Once a door's conditions hold, sending is your call, not a second ask.
 
 ## Other commands
 
-- **`code-review`** when a branch needs a review outside an implement run (implement already reviews its own work), e.g. after a fix round, before you ask RH to approve a merge.
+- **`code-review`** when a branch needs a review outside an implement run (implement already reviews its own work), e.g. after a fix round, before you ask RH to approve a merge, or when a build report does not name the two-axis review (Verify before relaying).
 - **`retro`** goes to every landed build session (`diagnosing-bugs` sessions included): after its PR merged and its cleanup is confirmed, before you archive it (SKILL.md Landed sessions and closeout). Send `/mattpocock-skills:retro` to that same session, since retro reads the session it runs in. Its candidates change the agent's environment (checks, coding standards, steering files): the session reports them to you and implements none, you write them on the Retro candidates issue, and RH picks at closeout (`references/closeout.md`).

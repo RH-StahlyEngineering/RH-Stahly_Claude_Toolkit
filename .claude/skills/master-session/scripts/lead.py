@@ -36,6 +36,9 @@ frozen. Grill rows come with the one that unfreezes the most ready issues first,
 
 A landed session (every PR it recorded is merged) is printed under LANDED with its next step, and no longer
 holds its group. While closeout is on, a CLOSEOUT line says so and nothing new starts.
+Blocked-by: an issue with an open Blocked-by issue is in no build, go or win row. The BLOCKED line names each
+with its open blockers, the state file keeps the list (`blocked_issues`), and `running add --command` refuses an
+`implement` for one until a later run reads its blockers as closed.
 A running session whose owed command is not confirmed run (`running add ... --command`, until `running sent`)
 is printed first, under COMMAND NOT SENT. A group with a running session gets no build, go or triage row. A plan row whose state the master
 changed (`blocked`: RH said not now) and every row the master added itself are kept as they are.
@@ -46,6 +49,7 @@ import json
 import math
 import os
 import sys
+import textwrap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python -I` leaves the script's folder out
@@ -61,6 +65,7 @@ PLAN_ROWS = (store.BUILD, store.GO, store.HELD, GRILL, WIN, "wayfinder:", "triag
 SESSION_POINTS = 8      # work one build session takes: sizes S 1, M 2, L 4, as in the planner
 COMPARE_FILE_CAP = 300  # GitHub lists at most this many changed files in a compare
 PRINT_ASKS = 20
+PRINT_BLOCKED = 10
 TEXT_NUMBERS = 12
 
 
@@ -274,6 +279,12 @@ def plan_rows(plan, state, area_paths, merged):
     return {"queue": own + queue, "go": go, "frozen": frozen}, briefs
 
 
+def blocked_issues(plan):
+    """Every open issue with an open Blocked-by issue: {number, by}. No implement goes out for one (the implement gate)."""
+    return [{"number": i["number"], "by": i["blocked_by"]}
+            for i in sorted(plan["issues"].values(), key=lambda i: i["number"]) if i["blocked_by"]]
+
+
 def render(plan, rows, briefs, state_path, owed=(), landed=(), closeout=None):
     """The lead list: commands owed to started sessions, what is the master's to start, what to ask RH and in which order."""
     def line(row):
@@ -283,10 +294,19 @@ def render(plan, rows, briefs, state_path, owed=(), landed=(), closeout=None):
     asks = [r for r in rows["queue"] if r.get("state") == "needs-rh"]
     declined = [r for r in rows["queue"] if r.get("state") == "blocked"]
     lines = [f"LEAD  recorded in {state_path}"[:planner.PRINT_WIDTH]]
+    blocked = blocked_issues(plan)
+
+    def owed_line(session):
+        sid, held = session.get("id"), store.blocked_ticket({"blocked_issues": blocked}, session.get("command"))
+        if not held:
+            return f"  {sid}  {session.get('command')}"
+        by = planner.numbers(held[1], TEXT_NUMBERS)  # its blocker is open: the command waits, it is not sent
+        return f"  {sid}  HOLD: #{held[0]} is blocked by open {by}. Send nothing; record `running wait`"
+
     if owed:  # a started session with no command has not begun its work: this comes before any new start
         lines.append(f"COMMAND NOT SENT  {len(owed)} (send each through peer-slash, confirm it ran, then "
                      "state.py running sent <session>)")
-        lines += [f"  {s.get('id')}  {s.get('command')}"[:planner.PRINT_WIDTH] for s in owed]
+        lines += [owed_line(s)[:planner.PRINT_WIDTH] for s in owed]
     if landed:  # merged: the session's steps are the master's own, in order, with no ask to RH
         lines.append(f"LANDED  {len(landed)} (yours to finish, in order: {', '.join(store.LANDED_STEPS)}; "
                      "state.py landed <session> <step>)")
@@ -297,6 +317,16 @@ def render(plan, rows, briefs, state_path, owed=(), landed=(), closeout=None):
                      "wait.")
     lines.append(f"START NOW  {len(mine)} (yours to take; a build only under the limits)")
     lines += [line(r) for r in mine]
+    # Ready but for an open blocker: none is in a row above, and each starts when its Blocked-by issues are closed.
+    # In the plan's ranked order, so the tickets of the groups worked on first are the ones shown.
+    by = {b["number"]: b["by"] for b in blocked}
+    waiting = list(dict.fromkeys(n for g in plan["groups"] for n in g["blocked"]))
+    if waiting:
+        pairs = [f"#{n} by {planner.numbers(by[n], 2)}" for n in waiting]
+        more = f"; +{len(pairs) - PRINT_BLOCKED} more" if len(pairs) > PRINT_BLOCKED else ""
+        lines.append(f"BLOCKED  {len(waiting)} ready but for an open Blocked-by issue: no implement until it is closed")
+        lines += textwrap.wrap("; ".join(pairs[:PRINT_BLOCKED]) + more, planner.PRINT_WIDTH - 10,
+                               initial_indent="  ", subsequent_indent="  ", break_on_hyphens=False)
     lines.append(f"ASK RH  {len(asks)}, one at a time, in this order (full question: {store.RUN}state.py show)")
     lines += [line(r) for r in asks[:PRINT_ASKS]]
     if len(asks) > PRINT_ASKS:
@@ -371,7 +401,9 @@ def main(argv=None, gh=planner.real_gh):
                        "show. Leave --snapshot out to read GitHub.")
     if args.remember and repo:
         remembered = {"repo": repo, "areas": str(Path(areas_file).resolve()) if areas_file else None, "base": base}
-        kept_in.write_text(json.dumps({k: v for k, v in remembered.items() if v}, indent=1) + "\n", encoding="utf-8")
+        others = {k: v for k, v in kept.items() if k not in remembered}  # merges.py keeps its settings here too
+        kept_in.write_text(json.dumps({**others, **{k: v for k, v in remembered.items() if v}}, indent=1) + "\n",
+                           encoding="utf-8")
         notices.append(f"REMEMBERED  {kept_in}: plain `{store.RUN}lead.py` now reads {repo}")
     area_paths = {a["slug"]: a.get("paths") or [] for a in areas["areas"]}
     plan = planner.build_plan(snapshot, areas)
@@ -384,7 +416,7 @@ def main(argv=None, gh=planner.real_gh):
 
     rows, briefs = plan_rows(plan, state, area_paths, merged)
     try:
-        store.set_rows(path, session, rows)
+        store.set_rows(path, session, {**rows, "blocked_issues": blocked_issues(plan)})
     except store.Refused as err:
         print(f"refused: {err}", file=sys.stderr)
         return 2

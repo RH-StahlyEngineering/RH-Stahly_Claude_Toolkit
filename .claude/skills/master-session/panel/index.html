@@ -71,6 +71,18 @@
     background: var(--warn-bg); color: var(--warn-fg);
     border-radius: 6px; padding: 10px 14px; margin-bottom: 12px;
   }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th { text-align: left; font-weight: 600; color: var(--muted); font-size: .75rem; padding: 2px 6px; }
+  td { padding: 4px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+  td.id { font-size: .75rem; color: var(--muted); }
+  tr[data-colour] td:first-child { border-left: 4px solid var(--c); }
+  tr[data-colour="red"] { --c: #c0392b; } tr[data-colour="amber"] { --c: #d68910; }
+  tr[data-colour="green"] { --c: #27ae60; } tr[data-colour="grey"] { --c: #95a5a6; color: var(--muted); }
+  button.copy { font: inherit; font-size: .7rem; margin-left: 6px; cursor: pointer; }
+  .answer { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; align-items: flex-start; }
+  .answer textarea { flex: 1 1 12rem; font: inherit; font-size: .85rem; min-height: 32px; }
+  .answer button { font: inherit; font-size: .8rem; min-height: 32px; cursor: pointer; }
+  .answer .sent { color: var(--accent); font-weight: 600; font-size: .85rem; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -85,7 +97,7 @@
 <script>
 (function () {
 "use strict";
-// Shows /state.json and nothing else. Keeps nothing of the state: every few seconds it asks
+// Shows /state.json; its one write is an answer on a red row (POST answer). Keeps nothing of the state: every few seconds it asks
 // again and redraws from the answer, so closing and reopening loses nothing. The one thing
 // it remembers is how RH reads the explanation: short or full.
 var EVERY_MS = 3000;
@@ -188,10 +200,109 @@ function list(box, rows, empty, more) {
   if (more) box.append(el("div", "more", more));
 }
 
+// rows: [{table: a row of room.table, tags, warn, meta}]. A session with no app link shows its ID to copy.
+var openFolds = {};   // session ID -> its explanation is open
+var ON = { rh: "on RH", session: "on a session", pr: "on a PR", check: "on a check" };
+function sessionTable(box, rows) {
+  if (!rows.length) { box.append(el("div", "none", "No session running.")); return; }
+  var table = el("table"); table.id = "sessions";
+  var head = el("tr");
+  ["Session", "ID", "Step", "Blocker"].forEach(function (h) { head.append(el("th", null, h)); });
+  table.append(el("thead")); table.tHead.append(head);
+  var body = el("tbody"); table.append(body);
+  rows.forEach(function (row) {
+    var t = row.table, tr = el("tr");
+    tr.dataset.colour = t.colour;
+    var name = el("td", "name");
+    if (t.link && /^claude:\/\//.test(t.link)) {   // only an app link: a state file must not make a page link
+      var a = el("a", null, t.name || t.id); a.href = t.link; name.append(a);
+    } else {
+      name.append(el("span", null, t.name || t.id));
+      var copy = el("button", "copy", "Copy ID"); copy.type = "button";
+      copy.addEventListener("click", function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(String(t.id)).catch(function () {});
+      });
+      name.append(copy);
+    }
+    (row.tags || []).forEach(function (tag) { if (tag) name.append(el("span", "tag", tag)); });
+    if (row.warn) name.append(el("span", "tag warn", row.warn));
+    if (row.meta) name.append(el("div", "meta", row.meta));
+    tr.append(name, el("td", "id", t.id), el("td", null, (t.step || "unknown") + (t.stalled ? " (stalled)" : "")));
+    var b = t.blocker;
+    tr.append(el("td", null, b ? (ON[b.on] || b.on) + ": " + (b.what || "") + (b.since ? " (since " + b.since + ")" : "")
+                              : (t.unknown ? "unknown" : "none")));
+    // A red row folds out the master's plain-English text; prose() builds text nodes only, so tags show, never run.
+    if (t.colour === "red" && (t.explain || t.recommendation)) {
+      var fold = el("details", "explain-fold");
+      fold.open = !!openFolds[t.id];   // the page redraws every few seconds: an open fold stays open
+      fold.addEventListener("toggle", function () { openFolds[t.id] = fold.open; });
+      fold.append(el("summary", null, "Explain"));
+      if (t.explain) fold.append(prose(t.explain));
+      if (t.recommendation) fold.append(el("p", "pick", "Recommendation: " + t.recommendation));
+      tr.lastChild.append(fold);
+    }
+    if (t.colour === "red") tr.lastChild.append(answerBox(t, sentFor(t)));
+    body.append(tr);
+  });
+  box.append(table);
+}
+
+// Answers. The inbox (from /state.json) says which red rows have an answer: the row shows Sent, handled or
+// not, until the master clears the blocker; an answer to an older blocker (another `since`) no longer counts. A draft lives here by session ID, so the
+// redraw every few seconds keeps what RH is typing. Sent answers can't be edited.
+var inbox = [];
+var drafts = {};      // session ID -> text being typed
+var sending = {};     // session ID -> a POST is on its way
+function sentFor(t) {
+  return inbox.find(function (e) { return e.session === t.id && e.since === t.since; });
+}
+var woken = {};       // answer ID -> what the server said when it tried to wake the master (this page's sends only)
+function answerBox(t, sent) {
+  var box = el("div", "answer");
+  if (sent) {
+    box.append(el("div", "sent", woken[sent.id] === false
+      ? "Sent; master not woken; it checks every few minutes" : "Sent, waiting for master"));
+    return box;
+  }
+  if (t.recommendation) {
+    var accept = el("button", "accept", "Accept recommendation"); accept.type = "button";
+    accept.disabled = sending[t.id] === true;
+    accept.addEventListener("click", function () { send(t.id, "accept", ""); });
+    box.append(accept);
+  }
+  var text = el("textarea"); text.rows = 2; text.dataset.session = t.id;
+  text.setAttribute("aria-label", "Answer for " + t.id);
+  text.value = drafts[t.id] || "";
+  text.addEventListener("input", function () { drafts[t.id] = text.value; });
+  var go = el("button", "send", "Send"); go.type = "button"; go.disabled = sending[t.id] === true;
+  go.addEventListener("click", function () { if (text.value.trim()) send(t.id, "text", text.value); });
+  box.append(text, go);
+  if (sending[t.id] && sending[t.id] !== true) box.append(el("div", "meta", sending[t.id]));
+  return box;
+}
+function send(id, kind, text) {
+  sending[id] = true;
+  if (last) draw(last.state, last.room);
+  fetch("answer", { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ session: id, kind: kind, text: text }) })
+    .then(function (response) {
+      return response.text().then(function (body) {
+        if (!response.ok) throw new Error(body.trim() || "HTTP " + response.status);
+        var entry = JSON.parse(body); woken[entry.id] = entry.woken;
+        inbox.push(entry); delete drafts[id]; delete sending[id];
+      });
+    })
+    .catch(function (err) { sending[id] = "Not sent: " + err.message; })
+    .then(function () { if (sending[id] === true) delete sending[id]; if (last) draw(last.state, last.room); });
+}
+
 // room: the store's own counts against the two limits (state.py room), so the page cannot disagree with it.
 function draw(s, room) {
   var focused = document.activeElement && main.contains(document.activeElement)
     ? document.activeElement.dataset.view : null;   // the timer's redraw must not take the keyboard away
+  var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA" && main.contains(document.activeElement)
+    ? { id: document.activeElement.dataset.session, start: document.activeElement.selectionStart,
+        end: document.activeElement.selectionEnd } : null;
   main.replaceChildren();
   var limits = s.limits || {};
 
@@ -217,9 +328,11 @@ function draw(s, room) {
       var pick = el("p", "pick"); pick.append(el("b", null, "My pick: "));
       pick.append(el("span", null, s.question.recommendation)); q.append(pick);
     }
-    if (s.question.asked_at) q.append(el("div", "meta", "Asked " + s.question.asked_at));
+    var asked = [s.question.id ? "Question " + s.question.id : "",
+                 s.question.asked_at ? "asked " + s.question.asked_at : ""].filter(Boolean).join(", ");
+    if (asked) q.append(el("div", "meta", asked.charAt(0).toUpperCase() + asked.slice(1)));
     (s.displaced || []).slice().reverse().forEach(function (old) {
-      q.append(el("div", "meta", "Comes back after this: " + (old.short || "")));
+      q.append(el("div", "meta", "Comes back after this: " + (old.id ? old.id + ": " : "") + (old.short || "")));
     });
     if (focused) focusView(focused);
   } else if (s.nothing_needed_said) {
@@ -234,24 +347,31 @@ function draw(s, room) {
       return { text: i.text || i.id, tags: [i.group, i.kind, i.state] };
     }), "Nothing queued.", queue.length > 3 ? (queue.length - 3) + " more after these" : "");
 
-  var running = s.running || [];
-  var runBox = section("Running", room.sessions + " of " + room.cap + " working");
+  // The sessions table: rows, colours and order are the store's own (room.table); the page only draws them.
+  var byId = {};
+  (s.running || []).forEach(function (r) { byId[r.id] = r; });
+  var runBox = section("Sessions", room.sessions + " of " + room.cap + " working");
   var landed = {};                 // the store's own answer on which sessions landed and their next step
   (room.landed || []).forEach(function (l) { landed[l.id] = l; });
-  list(runBox, running.map(function (r) {
+  sessionTable(runBox, (room.table || []).map(function (t) {
     // A row from an older master (no command, no reason, no mark) says nothing of it; the same for a row with no PR.
     // A step that waits on the session's own turn says what it waits on and since when, so no wait is silent.
+    var r = byId[t.id] || {};
     var owed = r.command && !r.command_sent, done = landed[r.id];
     var wait = r.wait && typeof r.wait === "object" ? r.wait : null;
     var prs = Array.isArray(r.pr) && r.pr.length ? "PR " + r.pr.map(function (n) { return "#" + n; }).join(" ") : "";
     var warn = done ? "landed, next: " + done.next
       : (r.command_missing ? "no command, no reason" : (owed && !wait ? "command not sent" : ""));
-    return { text: r.id, tags: [r.group, r.kind], warn: warn,
+    return { table: t, tags: [r.group, r.kind], warn: warn,
              meta: [prs ? prs + (done ? " merged" : "") : "", owed ? "owed: " + r.command : "",
                     r.no_command ? "no command: " + r.no_command : "",
                     wait ? "master waits since " + (wait.since || "?") + " on " + (wait["for"] || "?") : "",
                     r.deadline ? "time box until " + r.deadline : ""].filter(Boolean).join(" · ") };
-  }), "No session running.");
+  }));
+  if (typing) {
+    var again = main.querySelector('textarea[data-session="' + CSS.escape(typing.id || "") + '"]');
+    if (again) { again.focus(); again.setSelectionRange(typing.start, typing.end); }
+  }
   if (limits.lowered_sessions != null) {
     runBox.append(el("div", "meta", "Cap lowered from " + limits.sessions + ": " + (limits.lowered_reason || "no reason given")));
   }
@@ -265,9 +385,6 @@ function draw(s, room) {
                       p.approved ? "approved: the master merges" : ""],
                meta: wait ? "master waits since " + (wait.since || "?") + " on " + (wait["for"] || "?") : "" };
     }), "None.");
-
-  list(section("Sessions waiting on you", String((s.waiting || []).length)),
-    (s.waiting || []).map(function (w) { return { text: w.line || "waiting on you", tags: [w.id] }; }), "None.");
 
   if ((s.go || []).length) {
     list(section("Groups waiting for your go", String(s.go.length)),
@@ -301,6 +418,7 @@ function refresh() {
       if (!reply.ok) { say(reply.message); status.textContent = "Checked " + at; return; }
       notice.hidden = true;
       last = reply;
+      inbox = reply.inbox || [];
       draw(reply.state, reply.room);
       status.textContent = (reply.state.paused ? "Paused · " : "") + "Updated " + at;
     })

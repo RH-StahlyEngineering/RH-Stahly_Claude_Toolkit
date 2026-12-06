@@ -7,6 +7,9 @@ import type { Register } from 'claude-code'
 // The store is looked for beside this plugin first (the skill folder around
 // it), then in the installed skill. Found nowhere: the stop is allowed and
 // nothing is shown. Any failure here allows the stop and shows a warning.
+// The Stop message carries session_id and transcript_path; from them the
+// store keeps one field of its own, `resume`, so a conversation the app
+// restarted under a new session id is told to `state.py reclaim` its role.
 //
 // prompt.compose: the skill's text is summarised away by a compaction; the
 // state file is not. While this session is the state file's owner and not

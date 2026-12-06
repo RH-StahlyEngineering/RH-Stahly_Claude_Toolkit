@@ -76,12 +76,21 @@ The overnight check stands when nothing merged into the group's files and no spe
 
 ## What waits without a question
 
-The WAITING line counts what is nobody's step now:
+The WAITING and BLOCKED lines show what is nobody's step now:
 
 - **No Verdict yet:** ready issues the overnight check has not reached. They wait for it; they are not questions and not started. A Verdict is read from the `verdict:` label, the bot's comment on the issue, or the bot's comment for it on the repo's `ledger:verdicts` issue; a `VERDICTS` line in the plan means that issue could not be read this run.
 - **`ready-for-human`:** RH's own work. Show it when he asks.
+- **Blocked:** tickets ready but for an open Blocked-by issue, on the BLOCKED line with their blockers. None is in a row, and `running add --command` refuses an `implement` for one. A ticket starts after its blocker is closed and `lead.py` has run again (`references/pocock-flow.md`, The implement gate).
 - **Set aside:** rows you marked `blocked`. `queue drop <id>` brings one back at the next run.
+
+## Step, blocker and answers for the panel
+
+Every session you start from the plan gets a row in the panel's table. Keep it true:
+
+- **Step and blocker:** at each change, `running step <id> --step ... --on ... --what ...` (with `--link` and `--name` once known). A blocker on RH also takes `--explain` (the /wait-what text) and `--pick`.
+- **Inbox:** each turn, and when woken, `inbox list`; act on each `sent` answer in sent order, record the new step and blocker, then `inbox handled <id>`. The row shows Sent until the blocker clears.
+- **Stall:** a row on one step over 12 h is stalled; the Stop hook holds you until you push it along and record a new step (a stalled red row waits on RH instead).
 
 ## What `lead.py` keeps
 
-It rewrites the plan's rows (`build:`, `go:`, `win:`, `held:`, `grill:`, `wayfinder:`, `triage:`, `spec-check:`) and the `go` and `frozen` lists on every run. It keeps a `spec check:` freeze until you drop it, every row you added under another id, and any plan row whose state you changed, exactly as you set it. A group with a row in `running` gets no build, go or triage row, so record a session's end (`running drop <session>`) before the run that should offer the group again. A landed session no longer holds its group.
+It rewrites the plan's rows (`build:`, `go:`, `win:`, `held:`, `grill:`, `wayfinder:`, `triage:`, `spec-check:`) and the `go`, `frozen` and `blocked_issues` lists on every run. It keeps a `spec check:` freeze until you drop it, every row you added under another id, and any plan row whose state you changed, exactly as you set it. A group with a row in `running` gets no build, go or triage row, so record a session's end (`running drop <session>`) before the run that should offer the group again. A landed session no longer holds its group.
